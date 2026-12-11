@@ -37,8 +37,6 @@ DAILY_COOLDOWN_HOURS = 24
 DEFAULT_GALLERY_GOAL = 500
 
 router = Router()
-# Kullanici bazinda gorulmus onayli gonderi ID'leri: {user_id: [sub_id, ...]}
-shown_gallery_history: dict[int, list[int]] = {}
 
 
 def fmt_pts(value: float) -> str:
@@ -46,6 +44,14 @@ def fmt_pts(value: float) -> str:
     if val.is_integer():
         return str(int(val))
     return f"{val:g}"
+
+
+def fmt_user_label(user_id: int, username: str | None, full_name: str | None) -> str:
+    if username:
+        return f"@{username}"
+    if full_name:
+        return f"{full_name} [{user_id}]"
+    return f"ID:{user_id}"
 
 
 def get_reward_for_media(media_type: str | None) -> float:
@@ -126,6 +132,22 @@ def init_db() -> None:
                     status TEXT NOT NULL DEFAULT 'pending',
                     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 );
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS gallery_logs (
+                    id SERIAL PRIMARY KEY,
+                    recipient_user_id BIGINT NOT NULL,
+                    submission_id INTEGER NOT NULL REFERENCES submissions(id) ON DELETE CASCADE,
+                    sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                );
+                """
+            )
+            cur.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_gallery_logs_recipient_sub
+                ON gallery_logs (recipient_user_id, submission_id);
                 """
             )
             cur.execute(
@@ -305,6 +327,9 @@ def get_bot_stats() -> dict:
             )
             s_row = cur.fetchone() or (0, 0, 0, 0, 0, 0)
 
+            cur.execute("SELECT COUNT(*) FROM gallery_logs;")
+            g_row = cur.fetchone() or (0,)
+
     return {
         "total_users": int(u_row[0]),
         "banned_users": int(u_row[1]),
@@ -315,6 +340,7 @@ def get_bot_stats() -> dict:
         "rejected_subs": int(s_row[3]),
         "approved_photos": int(s_row[4]),
         "approved_videos": int(s_row[5]),
+        "gallery_sent_count": int(g_row[0]),
     }
 
 
@@ -492,6 +518,116 @@ def get_submission_for_user(submission_id: int, user_id: int) -> tuple[int, str,
             return int(row[0]), row[1], row[2], row[3]
 
 
+def get_submission_owner_and_views(submission_id: int) -> tuple | None:
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    s.id,
+                    s.user_id,
+                    u.username,
+                    u.full_name,
+                    s.media_type,
+                    s.status,
+                    s.caption,
+                    s.file_id,
+                    s.created_at
+                FROM submissions s
+                LEFT JOIN users u ON u.user_id = s.user_id
+                WHERE s.id = %s;
+                """,
+                (submission_id,),
+            )
+            sub_row = cur.fetchone()
+            if not sub_row:
+                return None
+
+            cur.execute(
+                """
+                SELECT
+                    g.recipient_user_id,
+                    u.username,
+                    u.full_name,
+                    g.sent_at
+                FROM gallery_logs g
+                LEFT JOIN users u ON u.user_id = g.recipient_user_id
+                WHERE g.submission_id = %s
+                ORDER BY g.id DESC
+                LIMIT 15;
+                """,
+                (submission_id,),
+            )
+            view_rows = cur.fetchall()
+            return sub_row, view_rows
+
+
+def get_gallery_history_logs(
+    limit: int = 20,
+    recipient_user_id: int | None = None,
+) -> list[tuple]:
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            if recipient_user_id is not None:
+                cur.execute(
+                    """
+                    SELECT
+                        g.id,
+                        g.recipient_user_id,
+                        ru.username,
+                        ru.full_name,
+                        g.submission_id,
+                        s.user_id,
+                        ou.username,
+                        ou.full_name,
+                        g.sent_at
+                    FROM gallery_logs g
+                    LEFT JOIN users ru ON ru.user_id = g.recipient_user_id
+                    LEFT JOIN submissions s ON s.id = g.submission_id
+                    LEFT JOIN users ou ON ou.user_id = s.user_id
+                    WHERE g.recipient_user_id = %s
+                    ORDER BY g.id DESC
+                    LIMIT %s;
+                    """,
+                    (recipient_user_id, limit),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT
+                        g.id,
+                        g.recipient_user_id,
+                        ru.username,
+                        ru.full_name,
+                        g.submission_id,
+                        s.user_id,
+                        ou.username,
+                        ou.full_name,
+                        g.sent_at
+                    FROM gallery_logs g
+                    LEFT JOIN users ru ON ru.user_id = g.recipient_user_id
+                    LEFT JOIN submissions s ON s.id = g.submission_id
+                    LEFT JOIN users ou ON ou.user_id = s.user_id
+                    ORDER BY g.id DESC
+                    LIMIT %s;
+                    """,
+                    (limit,),
+                )
+            return cur.fetchall()
+
+
+def record_gallery_sent(recipient_user_id: int, submission_id: int) -> None:
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO gallery_logs (recipient_user_id, submission_id)
+                VALUES (%s, %s);
+                """,
+                (recipient_user_id, submission_id),
+            )
+
+
 def get_pending_submissions(limit: int = 20) -> list[tuple[int, int, str | None, str | None, str, str | None]]:
     with get_db_connection() as conn:
         with conn.cursor() as cur:
@@ -542,42 +678,54 @@ def get_approved_photo_count() -> int:
             return int(row[0]) if row else 0
 
 
-def get_random_approved_photo(user_id: int | None = None) -> tuple[int, str, str | None] | None:
-    seen = shown_gallery_history.get(user_id, []) if user_id is not None else []
+def get_random_approved_photo(recipient_user_id: int) -> tuple[int, str, str | None, int, str | None, str | None] | None:
     with get_db_connection() as conn:
         with conn.cursor() as cur:
-            if seen:
+            cur.execute(
+                """
+                SELECT
+                    s.id,
+                    s.file_id,
+                    s.caption,
+                    s.user_id,
+                    u.username,
+                    u.full_name
+                FROM submissions s
+                LEFT JOIN users u ON u.user_id = s.user_id
+                WHERE s.media_type = 'photo'
+                  AND s.status = 'approved'
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM gallery_logs g
+                      WHERE g.recipient_user_id = %s
+                        AND g.submission_id = s.id
+                  )
+                ORDER BY RANDOM()
+                LIMIT 1;
+                """,
+                (recipient_user_id,),
+            )
+            row = cur.fetchone()
+
+            if not row:
+                # Kullanici havuzdaki tum onayli fotograflari gorduyse bu kullaniciya ait gecmisi sifirla
                 cur.execute(
-                    """
-                    SELECT id, file_id, caption
-                    FROM submissions
-                    WHERE media_type = 'photo'
-                      AND status = 'approved'
-                      AND NOT (id = ANY(%s))
-                    ORDER BY RANDOM()
-                    LIMIT 1;
-                    """,
-                    (seen,),
+                    "DELETE FROM gallery_logs WHERE recipient_user_id = %s;",
+                    (recipient_user_id,),
                 )
-                row = cur.fetchone()
-                if not row and user_id is not None:
-                    shown_gallery_history[user_id] = []
-                    cur.execute(
-                        """
-                        SELECT id, file_id, caption
-                        FROM submissions
-                        WHERE media_type = 'photo' AND status = 'approved'
-                        ORDER BY RANDOM()
-                        LIMIT 1;
-                        """
-                    )
-                    row = cur.fetchone()
-            else:
                 cur.execute(
                     """
-                    SELECT id, file_id, caption
-                    FROM submissions
-                    WHERE media_type = 'photo' AND status = 'approved'
+                    SELECT
+                        s.id,
+                        s.file_id,
+                        s.caption,
+                        s.user_id,
+                        u.username,
+                        u.full_name
+                    FROM submissions s
+                    LEFT JOIN users u ON u.user_id = s.user_id
+                    WHERE s.media_type = 'photo'
+                      AND s.status = 'approved'
                     ORDER BY RANDOM()
                     LIMIT 1;
                     """
@@ -587,12 +735,14 @@ def get_random_approved_photo(user_id: int | None = None) -> tuple[int, str, str
             if not row:
                 return None
 
-            sub_id, file_id, caption = int(row[0]), row[1], row[2]
-            if user_id is not None:
-                history = shown_gallery_history.setdefault(user_id, [])
-                if sub_id not in history:
-                    history.append(sub_id)
-            return sub_id, file_id, caption
+            return (
+                int(row[0]),
+                row[1],
+                row[2],
+                int(row[3]),
+                row[4],
+                row[5],
+            )
 
 
 def create_submission(user_id: int, media_type: str, file_id: str, caption: str | None) -> int:
@@ -839,6 +989,8 @@ async def cmd_help(message: Message) -> None:
         text += (
             "\n\nAdmin Komutlari:\n"
             "/istatistik - Bot, kullanici ve gonderi istatistiklerini gosterir\n"
+            "/galerigecmis [adet|kullanici_id] - Botun kime hangi resmi attigini gosterir\n"
+            "/kimatti <gonderi_id> - Gonderinin sahibini ve kimlere atildigini gosterir\n"
             "/onayla <gonderi_id> - Gonderiyi onaylar, kullaniciya puan ekler ve varsa hedef kanala paylasir\n"
             "/topluonayla [adet|id1 id2 ...] - Birden fazla gonderiyi tek seferde onaylar (varsayilan 10)\n"
             "/reddet <gonderi_id> - Gonderiyi reddeder ve kullaniciya bildirim gonderir\n"
@@ -870,9 +1022,94 @@ async def cmd_stats(message: Message) -> None:
         f"- Toplam gonderi: {stats['total_subs']}\n"
         f"- Onaylanan: {stats['approved_subs']} (Foto: {stats['approved_photos']}, Video: {stats['approved_videos']})\n"
         f"- Bekleyen: {stats['pending_subs']} | Reddedilen: {stats['rejected_subs']}\n"
+        f"- Galeri gonderim kaydi: {stats['gallery_sent_count']}\n"
         f"- Galeri hedefi: {stats['approved_photos']}/{goal}\n"
         f"- Hedef kanal: {channel_id or 'Ayarlanmamis'}"
     )
+
+
+@router.message(Command("galerigecmis"))
+async def cmd_gallery_history(message: Message) -> None:
+    if not message.from_user or message.from_user.id != ADMIN_ID:
+        return
+
+    parts = (message.text or "").strip().split()
+    recipient_filter: int | None = None
+    limit = 20
+
+    if len(parts) >= 2 and parts[1].isdigit():
+        val = int(parts[1])
+        if val >= 100000:
+            recipient_filter = val
+            if len(parts) >= 3 and parts[2].isdigit():
+                limit = max(1, min(50, int(parts[2])))
+        else:
+            limit = max(1, min(50, val))
+
+    rows = get_gallery_history_logs(limit=limit, recipient_user_id=recipient_filter)
+    if not rows:
+        await message.answer("Kayitli galeri gonderim gecmisi bulunamadi.")
+        return
+
+    header = (
+        f"Galeri Gonderim Gecmisi (Kullanici {recipient_filter}, Son {len(rows)}):"
+        if recipient_filter is not None
+        else f"Galeri Gonderim Gecmisi (Son {len(rows)}):"
+    )
+    lines = [header]
+    for _, r_uid, r_user, r_name, sub_id, o_uid, o_user, o_name, sent_at in rows:
+        alici = fmt_user_label(int(r_uid), r_user, r_name)
+        gonderen = fmt_user_label(int(o_uid), o_user, o_name) if o_uid is not None else "-"
+        zaman = sent_at.strftime("%d.%m %H:%M") if hasattr(sent_at, "strftime") else str(sent_at)
+        lines.append(f"- [{zaman}] {alici} <- Galeri #{sub_id} (Ekleyen: {gonderen})")
+
+    await message.answer("\n".join(lines))
+
+
+@router.message(Command("kimatti"))
+async def cmd_who_submitted(message: Message, bot: Bot) -> None:
+    if not message.from_user or message.from_user.id != ADMIN_ID:
+        return
+
+    parts = (message.text or "").strip().split()
+    if len(parts) != 2 or not parts[1].isdigit():
+        await message.answer("Kullanim: /kimatti <gonderi_id>")
+        return
+
+    sub_id = int(parts[1])
+    data = get_submission_owner_and_views(sub_id)
+    if not data:
+        await message.answer(f"#{sub_id} numarali gonderi bulunamadi.")
+        return
+
+    sub_row, view_rows = data
+    _, owner_id, owner_user, owner_name, media_type, status, caption, file_id, created_at = sub_row
+    owner_label = fmt_user_label(int(owner_id), owner_user, owner_name)
+    tarih = created_at.strftime("%d.%m.%Y %H:%M") if hasattr(created_at, "strftime") else str(created_at)
+
+    lines = [
+        f"Gonderi #{sub_id} Bilgisi:",
+        f"- Ekleyen: {owner_label} (ID: {owner_id})",
+        f"- Tur: {media_type} | Durum: {status}",
+        f"- Tarih: {tarih}",
+        f"- Aciklama: {caption or '-'}",
+    ]
+    if view_rows:
+        lines.append(f"- Son gonderildigi kisiler ({len(view_rows)}):")
+        for v_uid, v_user, v_name, sent_at in view_rows:
+            v_label = fmt_user_label(int(v_uid), v_user, v_name)
+            v_time = sent_at.strftime("%d.%m %H:%M") if hasattr(sent_at, "strftime") else str(sent_at)
+            lines.append(f"  * {v_label} [{v_time}]")
+    else:
+        lines.append("- Bu gonderi henuz kimseye /galeri ile atilmamis.")
+
+    info_text = "\n".join(lines)
+    if media_type == "photo" and file_id:
+        await bot.send_photo(chat_id=ADMIN_ID, photo=file_id, caption=info_text[:1024])
+    elif media_type == "video" and file_id:
+        await bot.send_video(chat_id=ADMIN_ID, video=file_id, caption=info_text[:1024])
+    else:
+        await message.answer(info_text)
 
 
 @router.message(Command("kurallar"))
@@ -904,22 +1141,34 @@ async def cmd_goal(message: Message) -> None:
 
 @router.message(Command("galeri"))
 async def cmd_gallery(message: Message, bot: Bot) -> None:
-    if message.from_user and is_user_banned(message.from_user.id):
+    if not message.from_user:
+        return
+    if is_user_banned(message.from_user.id):
         await message.answer("Hesabin bot kullanimina kapatilmistir.")
         return
-    uid = message.from_user.id if message.from_user else None
-    item = get_random_approved_photo(user_id=uid)
+
+    upsert_user(
+        message.from_user.id,
+        message.from_user.username,
+        message.from_user.full_name,
+    )
+
+    item = get_random_approved_photo(recipient_user_id=message.from_user.id)
     if not item:
         await message.answer("Galeride henuz onaylanmis fotograf bulunmuyor.")
         return
-    sub_id, file_id, caption = item
-    text = f"Galeri #{sub_id}" + (f"\n{caption}" if caption else "")
+
+    sub_id, file_id, caption, owner_id, owner_user, owner_name = item
+    owner_label = fmt_user_label(owner_id, owner_user, owner_name)
+    text = f"Galeri #{sub_id} | Ekleyen: {owner_label}" + (f"\n{caption}" if caption else "")
+
     await bot.send_photo(
         chat_id=message.chat.id,
         photo=file_id,
         caption=text,
         protect_content=True,
     )
+    record_gallery_sent(recipient_user_id=message.from_user.id, submission_id=sub_id)
 
 
 @router.message(Command("profil"))
