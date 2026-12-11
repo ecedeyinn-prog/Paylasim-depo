@@ -1136,6 +1136,23 @@ def build_delete_request_keyboard(request_id: int) -> InlineKeyboardMarkup:
     )
 
 
+def build_kisi_gecmis_keyboard(target_user_id: int, limit: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="Havuza Eklenen",
+                    callback_data=f"kh:up:{target_user_id}:{limit}",
+                ),
+                InlineKeyboardButton(
+                    text="Havuzdan Alinan",
+                    callback_data=f"kh:rec:{target_user_id}:{limit}",
+                ),
+            ]
+        ]
+    )
+
+
 def build_share_keyboard() -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     if GROUP_INVITE_LINK.startswith(("http://", "https://", "tg://")):
@@ -1195,7 +1212,7 @@ async def cmd_help(message: Message) -> None:
             "\n\nAdmin Komutlari:\n"
             "/istatistik - Bot, kullanici ve gonderi istatistiklerini gosterir\n"
             "/galerigecmis [adet|kullanici_id] - Botun kime hangi resmi attigini kullanici adlariyla gosterir\n"
-            "/kisigecmis <kullanici_adi|id> [adet] - Havuzdan aldigi ve havuza ekledigi resimleri 2 bolum halinde gosterir\n"
+            "/kisigecmis <kullanici_adi|id> [adet] - Hangi gecmisi gormek istedigini secenekle sorar\n"
             "/kimatti <gonderi_id> - Gonderiyi ekleyen kisinin telegram adini ve kullanici adini gosterir\n"
             "/silincekresimler - Silinmek istenen fotograflari onay/red butonlariyla listeler\n"
             "/onayla <gonderi_id> - Gonderiyi onaylar, kullaniciya puan ekler ve varsa hedef kanala paylasir\n"
@@ -1278,7 +1295,7 @@ async def cmd_gallery_history(message: Message) -> None:
 
 
 @router.message(Command("kisigecmis"))
-async def cmd_user_gallery_history(message: Message, bot: Bot) -> None:
+async def cmd_user_gallery_history(message: Message) -> None:
     if not message.from_user or message.from_user.id != ADMIN_ID:
         return
 
@@ -1298,22 +1315,86 @@ async def cmd_user_gallery_history(message: Message, bot: Bot) -> None:
         limit = max(1, min(30, int(parts[2])))
 
     target_label = fmt_user_with_username(target_uid, target_uname, target_fname)
-    received_rows = get_photos_sent_to_user(recipient_user_id=target_uid, limit=limit)
-    uploaded_rows = get_photos_uploaded_by_user(owner_user_id=target_uid, limit=limit)
-
     await message.answer(
-        f"EKRAN 1/2 - HAVUZDAN ALDIGI RESIMLER\n"
         f"Kisi: {target_label}\n"
-        f"Bulunan: {len(received_rows)} fotograf"
+        "Hangi gecmisi gormek istiyorsun? Havuza eklenen mi, havuzdan alinan mi?",
+        reply_markup=build_kisi_gecmis_keyboard(target_uid, limit),
     )
-    if not received_rows:
-        await message.answer("Bu kisinin havuzdan aldigi kayitli fotograf bulunmuyor.")
+
+
+@router.callback_query(F.data.startswith("kh:"))
+async def cb_kisi_gecmis_choice(callback: CallbackQuery, bot: Bot) -> None:
+    if not callback.from_user or callback.from_user.id != ADMIN_ID:
+        await callback.answer("Bu islem sadece admin icindir.", show_alert=True)
+        return
+
+    parts = (callback.data or "").split(":")
+    if len(parts) != 4 or parts[1] not in ("up", "rec") or not parts[2].isdigit() or not parts[3].isdigit():
+        await callback.answer("Gecersiz secim.", show_alert=True)
+        return
+
+    mode = parts[1]
+    target_uid = int(parts[2])
+    limit = max(1, min(30, int(parts[3])))
+
+    resolved = resolve_user_by_query(str(target_uid))
+    target_label = (
+        fmt_user_with_username(resolved[0], resolved[1], resolved[2])
+        if resolved is not None
+        else f"ID:{target_uid}"
+    )
+
+    chat_id = callback.message.chat.id if callback.message else ADMIN_ID
+    await callback.answer("Yukleniyor...")
+
+    if mode == "up":
+        uploaded_rows = get_photos_uploaded_by_user(owner_user_id=target_uid, limit=limit)
+        if not uploaded_rows:
+            await bot.send_message(
+                chat_id=chat_id,
+                text=f"{target_label} kullanicisinin havuza ekledigi kayitli fotograf bulunmuyor.",
+            )
+            return
+
+        await bot.send_message(
+            chat_id=chat_id,
+            text=f"HAVUZA EKLENEN RESIMLER ({target_label}) - {len(uploaded_rows)} adet:",
+        )
+        for sub_id, file_id, caption, status, created_at in uploaded_rows:
+            tarih = created_at.strftime("%d.%m.%Y %H:%M") if hasattr(created_at, "strftime") else str(created_at)
+            photo_caption = (
+                f"[Havuza Eklenen] Gonderi #{sub_id} ({status})\n"
+                f"Ekleyen: {target_label}\n"
+                f"Tarih: {tarih}"
+                + (f"\nNot: {caption}" if caption else "")
+            )
+            try:
+                await bot.send_photo(
+                    chat_id=chat_id,
+                    photo=file_id,
+                    caption=photo_caption[:1024],
+                )
+                await asyncio.sleep(0.25)
+            except Exception as exc:
+                logger.warning("Kisi gecmisi (eklenen) fotografi (#%s) gonderilemedi: %s", sub_id, exc)
     else:
+        received_rows = get_photos_sent_to_user(recipient_user_id=target_uid, limit=limit)
+        if not received_rows:
+            await bot.send_message(
+                chat_id=chat_id,
+                text=f"{target_label} kullanicisina havuzdan atilan kayitli fotograf bulunmuyor.",
+            )
+            return
+
+        await bot.send_message(
+            chat_id=chat_id,
+            text=f"HAVUZDAN ALINAN RESIMLER ({target_label}) - {len(received_rows)} adet:",
+        )
         for _, sub_id, file_id, caption, o_uid, o_user, o_name, sent_at in received_rows:
             owner_label = fmt_user_with_username(int(o_uid), o_user, o_name) if o_uid is not None else "-"
             tarih = sent_at.strftime("%d.%m.%Y %H:%M") if hasattr(sent_at, "strftime") else str(sent_at)
             photo_caption = (
-                f"[Ekran 1: Havuzdan Aldigi] Galeri #{sub_id}\n"
+                f"[Havuzdan Alinan] Galeri #{sub_id}\n"
                 f"Alan Kisi: {target_label}\n"
                 f"Ekleyen: {owner_label}\n"
                 f"Tarih: {tarih}"
@@ -1321,39 +1402,13 @@ async def cmd_user_gallery_history(message: Message, bot: Bot) -> None:
             )
             try:
                 await bot.send_photo(
-                    chat_id=ADMIN_ID,
+                    chat_id=chat_id,
                     photo=file_id,
                     caption=photo_caption[:1024],
                 )
                 await asyncio.sleep(0.25)
             except Exception as exc:
-                logger.warning("Kisi gecmisi (aldigi) fotografi (#%s) gonderilemedi: %s", sub_id, exc)
-
-    await message.answer(
-        f"EKRAN 2/2 - HAVUZA EKLEDIGI RESIMLER\n"
-        f"Kisi: {target_label}\n"
-        f"Bulunan: {len(uploaded_rows)} fotograf"
-    )
-    if not uploaded_rows:
-        await message.answer("Bu kisinin havuza ekledigi kayitli fotograf bulunmuyor.")
-    else:
-        for sub_id, file_id, caption, status, created_at in uploaded_rows:
-            tarih = created_at.strftime("%d.%m.%Y %H:%M") if hasattr(created_at, "strftime") else str(created_at)
-            photo_caption = (
-                f"[Ekran 2: Havuza Ekledigi] Gonderi #{sub_id} ({status})\n"
-                f"Ekleyen: {target_label}\n"
-                f"Tarih: {tarih}"
-                + (f"\nNot: {caption}" if caption else "")
-            )
-            try:
-                await bot.send_photo(
-                    chat_id=ADMIN_ID,
-                    photo=file_id,
-                    caption=photo_caption[:1024],
-                )
-                await asyncio.sleep(0.25)
-            except Exception as exc:
-                logger.warning("Kisi gecmisi (ekledigi) fotografi (#%s) gonderilemedi: %s", sub_id, exc)
+                logger.warning("Kisi gecmisi (alinan) fotografi (#%s) gonderilemedi: %s", sub_id, exc)
 
 
 @router.message(Command("kimatti"))
