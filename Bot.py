@@ -10,6 +10,7 @@ from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+import aiohttp
 import psycopg
 
 logging.basicConfig(level=logging.INFO)
@@ -103,19 +104,17 @@ async def keep_alive_loop() -> None:
         return
 
     ping_url = f"{RENDER_EXTERNAL_URL}/"
-    session = AiohttpSession(timeout=20)
-    try:
+    timeout = aiohttp.ClientTimeout(total=20)
+    async with aiohttp.ClientSession(timeout=timeout) as http_session:
         while True:
             await asyncio.sleep(KEEP_ALIVE_INTERVAL_SECONDS)
             try:
-                async with session._session.get(ping_url) as resp:  # type: ignore[union-attr]
+                async with http_session.get(ping_url) as resp:
                     logger.info("Keep-alive istegi gonderildi (%s) -> HTTP %s", ping_url, resp.status)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 logger.warning("Keep-alive istegi basarisiz (%s): %s", ping_url, exc)
-    finally:
-        await session.close()
 
 
 def get_db_connection():
