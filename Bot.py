@@ -40,12 +40,18 @@ SHARE_COOLDOWN_HOURS = 24
 DAILY_COOLDOWN_HOURS = 24
 DEFAULT_GALLERY_GOAL = 500
 KEEP_ALIVE_INTERVAL_SECONDS = 600  # 10 dakika
+SUPPORT_DIGEST_INTERVAL_SECONDS = 7200  # 2 saat
+DEFAULT_HISTORY_LIMIT = 100
+MAX_HISTORY_LIMIT = 200
+MAX_RANDOM_PHOTOS = 30
 
 HISTORY_PERIODS: dict[str, tuple[str, timedelta]] = {
     "10m": ("Son 10 Dakika", timedelta(minutes=10)),
     "1h": ("Son 1 Saat", timedelta(hours=1)),
     "2h": ("Son 2 Saat", timedelta(hours=2)),
     "1d": ("Son 1 Gun", timedelta(days=1)),
+    "7d": ("Son 7 Gun", timedelta(days=7)),
+    "all": ("Tum Zamanlar", timedelta(days=36500)),
 }
 
 router = Router()
@@ -80,6 +86,14 @@ def get_reward_for_media(media_type: str | None) -> float:
     if media_type == "video":
         return VIDEO_REWARD_POINTS
     return PHOTO_REWARD_POINTS
+
+
+def clamp_history_limit(raw_limit: int) -> int:
+    return max(1, min(MAX_HISTORY_LIMIT, raw_limit))
+
+
+def clamp_random_count(raw_count: int) -> int:
+    return max(1, min(MAX_RANDOM_PHOTOS, raw_count))
 
 
 class _HealthHandler(BaseHTTPRequestHandler):
@@ -205,6 +219,18 @@ def init_db() -> None:
             )
             cur.execute(
                 """
+                CREATE TABLE IF NOT EXISTS support_tickets (
+                    id SERIAL PRIMARY KEY,
+                    user_id BIGINT NOT NULL REFERENCES users(user_id),
+                    message_text TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'open',
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    closed_at TIMESTAMPTZ
+                );
+                """
+            )
+            cur.execute(
+                """
                 CREATE TABLE IF NOT EXISTS bot_settings (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
@@ -229,6 +255,69 @@ def init_db() -> None:
                 """,
                 (str(DEFAULT_GALLERY_GOAL),),
             )
+
+
+def create_support_ticket(user_id: int, message_text: str) -> int:
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO support_tickets (user_id, message_text, status)
+                VALUES (%s, %s, 'open')
+                RETURNING id;
+                """,
+                (user_id, message_text),
+            )
+            row = cur.fetchone()
+            return int(row[0])
+
+
+def get_open_support_tickets(limit: int = 50) -> list[tuple]:
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    t.id,
+                    t.user_id,
+                    u.username,
+                    u.full_name,
+                    t.message_text,
+                    t.created_at
+                FROM support_tickets t
+                LEFT JOIN users u ON u.user_id = t.user_id
+                WHERE t.status = 'open'
+                ORDER BY t.id ASC
+                LIMIT %s;
+                """,
+                (limit,),
+            )
+            return cur.fetchall()
+
+
+def close_support_ticket(ticket_id: int) -> tuple[bool, str]:
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT status FROM support_tickets WHERE id = %s;",
+                (ticket_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return False, "Destek kaydi bulunamadi."
+            if str(row[0]) != "open":
+                return False, "Bu destek kaydi zaten kapatilmis."
+
+            cur.execute(
+                """
+                UPDATE support_tickets
+                SET status = 'closed',
+                    closed_at = NOW()
+                WHERE id = %s;
+                """,
+                (ticket_id,),
+            )
+            return True, f"Destek #{ticket_id} kapatildi."
 
 
 def get_setting(key: str) -> str | None:
@@ -431,18 +520,22 @@ def get_bot_stats() -> dict:
                     COUNT(*) FILTER (WHERE status = 'pending'),
                     COUNT(*) FILTER (WHERE status = 'approved'),
                     COUNT(*) FILTER (WHERE status = 'rejected'),
+                    COUNT(*) FILTER (WHERE status = 'deleted'),
                     COUNT(*) FILTER (WHERE media_type = 'photo' AND status = 'approved'),
                     COUNT(*) FILTER (WHERE media_type = 'video' AND status = 'approved')
                 FROM submissions;
                 """
             )
-            s_row = cur.fetchone() or (0, 0, 0, 0, 0, 0)
+            s_row = cur.fetchone() or (0, 0, 0, 0, 0, 0, 0)
 
             cur.execute("SELECT COUNT(*) FROM gallery_logs;")
             g_row = cur.fetchone() or (0,)
 
             cur.execute("SELECT COUNT(*) FROM delete_requests WHERE status = 'pending';")
             d_row = cur.fetchone() or (0,)
+
+            cur.execute("SELECT COUNT(*) FROM support_tickets WHERE status = 'open';")
+            t_row = cur.fetchone() or (0,)
 
     return {
         "total_users": int(u_row[0]),
@@ -452,10 +545,12 @@ def get_bot_stats() -> dict:
         "pending_subs": int(s_row[1]),
         "approved_subs": int(s_row[2]),
         "rejected_subs": int(s_row[3]),
-        "approved_photos": int(s_row[4]),
-        "approved_videos": int(s_row[5]),
+        "deleted_subs": int(s_row[4]),
+        "approved_photos": int(s_row[5]),
+        "approved_videos": int(s_row[6]),
         "gallery_sent_count": int(g_row[0]),
         "pending_deletes": int(d_row[0]),
+        "open_tickets": int(t_row[0]),
     }
 
 
@@ -610,6 +705,93 @@ def get_photo_submission_by_id(submission_id: int) -> tuple[int, str, str | None
             if not row:
                 return None
             return int(row[0]), str(row[1]), row[2], str(row[3])
+
+
+def delete_photo_submissions_by_ids(submission_ids: list[int]) -> dict[str, list[int]]:
+    deleted: list[int] = []
+    already_deleted: list[int] = []
+    not_found: list[int] = []
+
+    if not submission_ids:
+        return {"deleted": deleted, "already_deleted": already_deleted, "not_found": not_found}
+
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            for sub_id in submission_ids:
+                cur.execute(
+                    """
+                    SELECT status
+                    FROM submissions
+                    WHERE id = %s
+                      AND media_type = 'photo';
+                    """,
+                    (sub_id,),
+                )
+                row = cur.fetchone()
+                if not row:
+                    not_found.append(sub_id)
+                    continue
+
+                current_status = str(row[0])
+                if current_status == "deleted":
+                    already_deleted.append(sub_id)
+                    continue
+
+                cur.execute(
+                    "UPDATE submissions SET status = 'deleted' WHERE id = %s;",
+                    (sub_id,),
+                )
+                cur.execute(
+                    """
+                    UPDATE delete_requests
+                    SET status = 'approved'
+                    WHERE submission_id = %s
+                      AND status = 'pending';
+                    """,
+                    (sub_id,),
+                )
+                deleted.append(sub_id)
+
+    return {
+        "deleted": deleted,
+        "already_deleted": already_deleted,
+        "not_found": not_found,
+    }
+
+
+def get_random_approved_photos_batch(count: int) -> list[tuple[int, str, str | None, int | None, str | None, str | None]]:
+    safe_count = clamp_random_count(count)
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    s.id,
+                    s.file_id,
+                    s.caption,
+                    s.user_id,
+                    u.username,
+                    u.full_name
+                FROM submissions s
+                LEFT JOIN users u ON u.user_id = s.user_id
+                WHERE s.media_type = 'photo'
+                  AND s.status = 'approved'
+                ORDER BY RANDOM()
+                LIMIT %s;
+                """,
+                (safe_count,),
+            )
+            return [
+                (
+                    int(r[0]),
+                    str(r[1]),
+                    r[2],
+                    int(r[3]) if r[3] is not None else None,
+                    r[4],
+                    r[5],
+                )
+                for r in cur.fetchall()
+            ]
 
 
 def get_user_submission_counts(user_id: int) -> tuple[int, int, int]:
@@ -770,9 +952,10 @@ def get_submission_owner_info(submission_id: int) -> tuple | None:
 
 
 def get_gallery_history_logs(
-    limit: int = 20,
+    limit: int = DEFAULT_HISTORY_LIMIT,
     recipient_user_id: int | None = None,
 ) -> list[tuple]:
+    safe_limit = clamp_history_limit(limit)
     with get_db_connection() as conn:
         with conn.cursor() as cur:
             if recipient_user_id is not None:
@@ -796,7 +979,7 @@ def get_gallery_history_logs(
                     ORDER BY g.id DESC
                     LIMIT %s;
                     """,
-                    (recipient_user_id, limit),
+                    (recipient_user_id, safe_limit),
                 )
             else:
                 cur.execute(
@@ -818,12 +1001,13 @@ def get_gallery_history_logs(
                     ORDER BY g.id DESC
                     LIMIT %s;
                     """,
-                    (limit,),
+                    (safe_limit,),
                 )
             return cur.fetchall()
 
 
-def get_photos_sent_to_user(recipient_user_id: int, limit: int = 15) -> list[tuple]:
+def get_photos_sent_to_user(recipient_user_id: int, limit: int = DEFAULT_HISTORY_LIMIT) -> list[tuple]:
+    safe_limit = clamp_history_limit(limit)
     with get_db_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -845,12 +1029,13 @@ def get_photos_sent_to_user(recipient_user_id: int, limit: int = 15) -> list[tup
                 ORDER BY g.id DESC
                 LIMIT %s;
                 """,
-                (recipient_user_id, limit),
+                (recipient_user_id, safe_limit),
             )
             return cur.fetchall()
 
 
-def get_photos_uploaded_by_user(owner_user_id: int, limit: int = 15) -> list[tuple]:
+def get_photos_uploaded_by_user(owner_user_id: int, limit: int = DEFAULT_HISTORY_LIMIT) -> list[tuple]:
+    safe_limit = clamp_history_limit(limit)
     with get_db_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -867,12 +1052,13 @@ def get_photos_uploaded_by_user(owner_user_id: int, limit: int = 15) -> list[tup
                 ORDER BY s.id DESC
                 LIMIT %s;
                 """,
-                (owner_user_id, limit),
+                (owner_user_id, safe_limit),
             )
             return cur.fetchall()
 
 
-def get_all_uploaded_photos_since(since_dt: datetime, limit: int = 20) -> list[tuple]:
+def get_all_uploaded_photos_since(since_dt: datetime, limit: int = DEFAULT_HISTORY_LIMIT) -> list[tuple]:
+    safe_limit = clamp_history_limit(limit)
     with get_db_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -893,12 +1079,13 @@ def get_all_uploaded_photos_since(since_dt: datetime, limit: int = 20) -> list[t
                 ORDER BY s.id DESC
                 LIMIT %s;
                 """,
-                (since_dt, limit),
+                (since_dt, safe_limit),
             )
             return cur.fetchall()
 
 
-def get_all_sent_photos_since(since_dt: datetime, limit: int = 20) -> list[tuple]:
+def get_all_sent_photos_since(since_dt: datetime, limit: int = DEFAULT_HISTORY_LIMIT) -> list[tuple]:
+    safe_limit = clamp_history_limit(limit)
     with get_db_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -924,7 +1111,7 @@ def get_all_sent_photos_since(since_dt: datetime, limit: int = 20) -> list[tuple
                 ORDER BY g.id DESC
                 LIMIT %s;
                 """,
-                (since_dt, limit),
+                (since_dt, safe_limit),
             )
             return cur.fetchall()
 
@@ -1234,6 +1421,73 @@ async def publish_to_channel(
         return False
 
 
+async def _send_chunked_messages(bot: Bot, chat_id: int, lines: list[str], max_len: int = 3800) -> None:
+    if not lines:
+        return
+    chunk: list[str] = []
+    current_len = 0
+    for line in lines:
+        add_len = len(line) + (1 if chunk else 0)
+        if chunk and current_len + add_len > max_len:
+            await bot.send_message(chat_id=chat_id, text="\n".join(chunk))
+            chunk = [line]
+            current_len = len(line)
+        else:
+            chunk.append(line)
+            current_len += add_len
+    if chunk:
+        await bot.send_message(chat_id=chat_id, text="\n".join(chunk))
+
+
+def build_support_close_keyboard(ticket_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="Destek Bitir", callback_data=f"supclose:{ticket_id}")]
+        ]
+    )
+
+
+async def send_open_support_tickets_to_admin(bot: Bot) -> int:
+    tickets = await run_db(get_open_support_tickets, limit=50)
+    if not tickets:
+        return 0
+
+    sent = 0
+    for ticket_id, uid, uname, fname, msg_text, created_at in tickets:
+        sender_label = fmt_user_with_username(int(uid), uname, fname)
+        tarih = created_at.strftime("%d.%m.%Y %H:%M") if hasattr(created_at, "strftime") else str(created_at)
+        text = (
+            f"Destek / Yorum Kaydi #{ticket_id}\n"
+            f"Gonderen: {sender_label}\n"
+            f"Tarih: {tarih}\n"
+            f"Mesaj: {msg_text}"
+        )
+        try:
+            await bot.send_message(
+                chat_id=ADMIN_ID,
+                text=text[:4096],
+                reply_markup=build_support_close_keyboard(int(ticket_id)),
+            )
+            sent += 1
+            await asyncio.sleep(0.2)
+        except Exception as exc:
+            logger.warning("Destek kaydi #%s admine gonderilemedi: %s", ticket_id, exc)
+    return sent
+
+
+async def support_digest_loop(bot: Bot) -> None:
+    while True:
+        await asyncio.sleep(SUPPORT_DIGEST_INTERVAL_SECONDS)
+        try:
+            sent = await send_open_support_tickets_to_admin(bot)
+            if sent > 0:
+                logger.info("2 saatlik destek ozeti gonderildi: %s kayit", sent)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Destek ozeti dongusu hatasi: %s", exc)
+
+
 def build_moderation_keyboard(submission_id: int, media_type: str = "photo") -> InlineKeyboardMarkup:
     pts = get_reward_for_media(media_type)
     pts_str = fmt_pts(pts)
@@ -1262,50 +1516,75 @@ def build_delete_request_keyboard(request_id: int) -> InlineKeyboardMarkup:
 
 
 def build_kisi_gecmis_keyboard(target_user_id: int, limit: int) -> InlineKeyboardMarkup:
+    safe_limit = clamp_history_limit(limit)
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="Havuza Eklenen",
-                    callback_data=f"kh:up:{target_user_id}:{limit}",
+                    text="Havuza Eklenen (Foto)",
+                    callback_data=f"kh:up:{target_user_id}:{safe_limit}",
                 ),
                 InlineKeyboardButton(
-                    text="Havuzdan Alinan",
-                    callback_data=f"kh:rec:{target_user_id}:{limit}",
+                    text="Havuzdan Alinan (Foto)",
+                    callback_data=f"kh:rec:{target_user_id}:{safe_limit}",
                 ),
-            ]
+            ],
+            [
+                InlineKeyboardButton(
+                    text="Havuza Eklenen (Liste)",
+                    callback_data=f"kh:up_txt:{target_user_id}:{safe_limit}",
+                ),
+                InlineKeyboardButton(
+                    text="Havuzdan Alinan (Liste)",
+                    callback_data=f"kh:rec_txt:{target_user_id}:{safe_limit}",
+                ),
+            ],
         ]
     )
 
 
 def build_gecmis_period_keyboard(limit: int) -> InlineKeyboardMarkup:
+    safe_limit = clamp_history_limit(limit)
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="Son 10 Dk", callback_data=f"gh_p:10m:{limit}"),
-                InlineKeyboardButton(text="Son 1 Saat", callback_data=f"gh_p:1h:{limit}"),
+                InlineKeyboardButton(text="Son 10 Dk", callback_data=f"gh_p:10m:{safe_limit}"),
+                InlineKeyboardButton(text="Son 1 Saat", callback_data=f"gh_p:1h:{safe_limit}"),
+                InlineKeyboardButton(text="Son 2 Saat", callback_data=f"gh_p:2h:{safe_limit}"),
             ],
             [
-                InlineKeyboardButton(text="Son 2 Saat", callback_data=f"gh_p:2h:{limit}"),
-                InlineKeyboardButton(text="Son 1 Gun", callback_data=f"gh_p:1d:{limit}"),
+                InlineKeyboardButton(text="Son 1 Gun", callback_data=f"gh_p:1d:{safe_limit}"),
+                InlineKeyboardButton(text="Son 7 Gun", callback_data=f"gh_p:7d:{safe_limit}"),
+                InlineKeyboardButton(text="Tum Zamanlar", callback_data=f"gh_p:all:{safe_limit}"),
             ],
         ]
     )
 
 
 def build_gecmis_direction_keyboard(period_key: str, limit: int) -> InlineKeyboardMarkup:
+    safe_limit = clamp_history_limit(limit)
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="Havuza Eklenen",
-                    callback_data=f"gh_d:{period_key}:up:{limit}",
+                    text="Havuza Eklenen (Foto)",
+                    callback_data=f"gh_d:{period_key}:up:{safe_limit}",
                 ),
                 InlineKeyboardButton(
-                    text="Havuzdan Cikan",
-                    callback_data=f"gh_d:{period_key}:out:{limit}",
+                    text="Havuzdan Cikan (Foto)",
+                    callback_data=f"gh_d:{period_key}:out:{safe_limit}",
                 ),
-            ]
+            ],
+            [
+                InlineKeyboardButton(
+                    text="Havuza Eklenen (Liste)",
+                    callback_data=f"gh_d:{period_key}:up_txt:{safe_limit}",
+                ),
+                InlineKeyboardButton(
+                    text="Havuzdan Cikan (Liste)",
+                    callback_data=f"gh_d:{period_key}:out_txt:{safe_limit}",
+                ),
+            ],
         ]
     )
 
@@ -1363,13 +1642,16 @@ async def cmd_help(message: Message) -> None:
         "/gunluk - Gunluk odul/puan hakkini kontrol eder veya kazandirir\n"
         "/kurallar - Galeri ve puan sistemi kurallarini gosterir\n"
         "/paylas - Grup davet baglantisini sunar ve paylasim puani kazandirir\n"
-        "/resimsil <gonderi_id> <aciklama> - Aciklama girerek admine silme talebi gonderir"
+        "/resimsil <gonderi_id> <aciklama> - Aciklama girerek admine silme talebi gonderir\n"
+        "/admindestek <mesaj> - Destek, sikayet veya yorum talebini admine iletir"
     )
     if is_admin:
         text += (
             "\n\nAdmin Komutlari:\n"
             "/istatistik - Bot, kullanici ve gonderi istatistiklerini gosterir\n"
-            "/gecmis [adet] - Zaman dilimi ve havuza eklenen/cikan secenegiyle gecmis resimleri gosterir\n"
+            f"/gecmis [adet] - Zaman dilimi ve foto/liste secenegiyle gecmis resimleri gosterir (varsayilan {DEFAULT_HISTORY_LIMIT}, maks {MAX_HISTORY_LIMIT})\n"
+            f"/rastgelefoto [adet] - Galeriden onayli fotograflardan istenen adet kadar rastgele atar (1-{MAX_RANDOM_PHOTOS})\n"
+            "/fotosil <id1> [id2 ...] - ID'si verilen fotograflari havuzdan silinmis olarak isaretler\n"
             "/galerigecmis [adet|kullanici_id] - Botun kime hangi resmi attigini kullanici adlariyla gosterir\n"
             "/kisigecmis <kullanici_adi|id> [adet] - Hangi gecmisi gormek istedigini secenekle sorar\n"
             "/kimatti <gonderi_id> - Gonderiyi ekleyen kisinin telegram adini ve kullanici adini gosterir\n"
@@ -1392,6 +1674,63 @@ async def cmd_help(message: Message) -> None:
     await message.answer(text)
 
 
+@router.message(Command("admindestek"))
+async def cmd_user_support(message: Message) -> None:
+    if not message.from_user:
+        return
+    if await run_db(is_user_banned, message.from_user.id):
+        await message.answer("Hesabin bot kullanimina kapatilmistir.")
+        return
+
+    await run_db(
+        upsert_user,
+        message.from_user.id,
+        message.from_user.username,
+        message.from_user.full_name,
+    )
+
+    raw_text = (message.text or "").strip()
+    parts = raw_text.split(maxsplit=1)
+    support_msg = parts[1].strip() if len(parts) >= 2 and parts[1].strip() else ""
+    if not support_msg:
+        await message.answer(
+            "Destek, sikayet veya yorumunu yazmak icin:\n"
+            "/admindestek <mesajin>\n"
+            "Ornek: /admindestek Galeri puanim eksik gorunuyor"
+        )
+        return
+
+    ticket_id = await run_db(create_support_ticket, message.from_user.id, support_msg)
+    await message.answer(
+        f"Destek/yorum talebin (#{ticket_id}) kaydedildi. "
+        "Acik talepler her 2 saatte bir admine iletilmektedir."
+    )
+
+
+@router.callback_query(F.data.startswith("supclose:"))
+async def cb_close_support_ticket(callback: CallbackQuery) -> None:
+    if not callback.from_user or callback.from_user.id != ADMIN_ID:
+        await callback.answer("Bu islem sadece admin icindir.", show_alert=True)
+        return
+
+    parts = (callback.data or "").split(":")
+    if len(parts) != 2 or not parts[1].isdigit():
+        await callback.answer("Gecersiz destek ID.", show_alert=True)
+        return
+
+    ticket_id = int(parts[1])
+    ok, msg = await run_db(close_support_ticket, ticket_id)
+    if not ok:
+        await callback.answer(msg, show_alert=True)
+        return
+
+    if callback.message:
+        updated_text = ((callback.message.text or "") + "\n\nDurum: DESTEK BITIRILDI")[:4096]
+        await callback.message.edit_text(updated_text, reply_markup=None)
+
+    await callback.answer("Destek bitirildi.")
+
+
 @router.message(Command("istatistik"))
 async def cmd_stats(message: Message) -> None:
     if not message.from_user or message.from_user.id != ADMIN_ID:
@@ -1405,11 +1744,102 @@ async def cmd_stats(message: Message) -> None:
         f"- Toplam puan: {fmt_pts(stats['total_points'])}\n"
         f"- Toplam gonderi: {stats['total_subs']}\n"
         f"- Onaylanan: {stats['approved_subs']} (Foto: {stats['approved_photos']}, Video: {stats['approved_videos']})\n"
-        f"- Bekleyen: {stats['pending_subs']} | Reddedilen: {stats['rejected_subs']}\n"
+        f"- Bekleyen: {stats['pending_subs']} | Reddedilen: {stats['rejected_subs']} | Silinen: {stats['deleted_subs']}\n"
+        f"- Acik destek/yorum talebi: {stats['open_tickets']}\n"
         f"- Bekleyen silme talebi: {stats['pending_deletes']}\n"
         f"- Galeri gonderim kaydi: {stats['gallery_sent_count']}\n"
         f"- Galeri hedefi: {stats['approved_photos']}/{goal}\n"
         f"- Hedef kanal: {channel_id or 'Ayarlanmamis'}"
+    )
+
+
+@router.message(Command("fotosil"))
+async def cmd_delete_photos_by_id(message: Message) -> None:
+    if not message.from_user or message.from_user.id != ADMIN_ID:
+        return
+
+    raw_args = (message.text or "").strip().split(maxsplit=1)
+    arg_str = raw_args[1].strip() if len(raw_args) > 1 else ""
+    tokens = re.findall(r"\d+", arg_str)
+    if not tokens:
+        await message.answer("Kullanim: /fotosil <gonderi_id> [gonderi_id2 ...]\nOrnek: /fotosil 42 veya /fotosil 42 43 44")
+        return
+
+    seen_ids: set[int] = set()
+    target_ids: list[int] = []
+    for tok in tokens:
+        val = int(tok)
+        if val not in seen_ids:
+            seen_ids.add(val)
+            target_ids.append(val)
+
+    result = await run_db(delete_photo_submissions_by_ids, target_ids)
+    deleted_ids = result["deleted"]
+    already_ids = result["already_deleted"]
+    missing_ids = result["not_found"]
+
+    lines = []
+    if deleted_ids:
+        lines.append("Silindi (havuzdan cikarildi): " + ", ".join(f"#{i}" for i in deleted_ids))
+    if already_ids:
+        lines.append("Zaten silinmis: " + ", ".join(f"#{i}" for i in already_ids))
+    if missing_ids:
+        lines.append("Fotograf kaydi bulunamadi: " + ", ".join(f"#{i}" for i in missing_ids))
+
+    await message.answer("\n".join(lines) if lines else "Islem yapilmadi.")
+
+
+@router.message(Command("rastgelefoto"))
+async def cmd_random_photos(message: Message, bot: Bot) -> None:
+    if not message.from_user or message.from_user.id != ADMIN_ID:
+        return
+
+    parts = (message.text or "").strip().split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        await message.answer(
+            f"Kullanim: /rastgelefoto <adet> (1-{MAX_RANDOM_PHOTOS})\nOrnek: /rastgelefoto 5"
+        )
+        return
+
+    requested_count = int(parts[1])
+    if requested_count < 1:
+        await message.answer("En az 1 adet girmelisin. Ornek: /rastgelefoto 3")
+        return
+
+    count = clamp_random_count(requested_count)
+    rows = await run_db(get_random_approved_photos_batch, count)
+    if not rows:
+        await message.answer("Galeride onaylanmis fotograf bulunmuyor.")
+        return
+
+    chat_id = message.chat.id
+    note = f" (en fazla {MAX_RANDOM_PHOTOS} adet gonderilir)" if requested_count > MAX_RANDOM_PHOTOS else ""
+    await message.answer(f"Galeriden {len(rows)} adet rastgele fotograf gonderiliyor{note}...")
+
+    sent_count = 0
+    failed_count = 0
+    for idx, (sub_id, file_id, caption, o_uid, o_user, o_name) in enumerate(rows, start=1):
+        owner_label = fmt_user_with_username(o_uid, o_user, o_name) if o_uid is not None else "-"
+        photo_caption = (
+            f"Rastgele Foto ({idx}/{len(rows)}) - Gonderi #{sub_id}\n"
+            f"Ekleyen: {owner_label}"
+            + (f"\nNot: {caption}" if caption else "")
+        )
+        try:
+            await bot.send_photo(
+                chat_id=chat_id,
+                photo=file_id,
+                caption=photo_caption[:1024],
+            )
+            sent_count += 1
+            await asyncio.sleep(0.25)
+        except Exception as exc:
+            failed_count += 1
+            logger.warning("Rastgele fotograf #%s gonderilemedi: %s", sub_id, exc)
+
+    await message.answer(
+        f"Rastgele foto islemi tamamlandi: {sent_count}/{len(rows)} gonderildi"
+        + (f" (Hata: {failed_count})" if failed_count else ".")
     )
 
 
@@ -1419,11 +1849,12 @@ async def cmd_history(message: Message) -> None:
         return
 
     parts = (message.text or "").strip().split()
-    limit = 20
+    limit = DEFAULT_HISTORY_LIMIT
     if len(parts) >= 2 and parts[1].isdigit():
-        limit = max(1, min(50, int(parts[1])))
+        limit = clamp_history_limit(int(parts[1]))
 
     await message.answer(
+        f"Gecmis Limiti: {limit} kayit (maks {MAX_HISTORY_LIMIT})\n"
         "Hangi zaman araligindaki gecmisi gormek istiyorsun?",
         reply_markup=build_gecmis_period_keyboard(limit),
     )
@@ -1441,14 +1872,14 @@ async def cb_gecmis_period(callback: CallbackQuery) -> None:
         return
 
     period_key = parts[1]
-    limit = max(1, min(50, int(parts[2])))
+    limit = clamp_history_limit(int(parts[2]))
     period_label = HISTORY_PERIODS[period_key][0]
 
     await callback.answer()
     if callback.message:
         await callback.message.edit_text(
-            f"Zaman araligi: {period_label}\n"
-            "Hangi gecmisi gormek istiyorsun? Havuza eklenen mi, havuzdan cikan mi?",
+            f"Zaman araligi: {period_label} | Limit: {limit}\n"
+            "Fotograf olarak mi, hizli metin listesi olarak mi gelsin?",
             reply_markup=build_gecmis_direction_keyboard(period_key, limit),
         )
 
@@ -1463,28 +1894,41 @@ async def cb_gecmis_direction(callback: CallbackQuery, bot: Bot) -> None:
     if (
         len(parts) != 4
         or parts[1] not in HISTORY_PERIODS
-        or parts[2] not in ("up", "out")
+        or parts[2] not in ("up", "out", "up_txt", "out_txt")
         or not parts[3].isdigit()
     ):
         await callback.answer("Gecersiz secim.", show_alert=True)
         return
 
     period_key = parts[1]
-    direction = parts[2]
-    limit = max(1, min(50, int(parts[3])))
+    mode = parts[2]
+    limit = clamp_history_limit(int(parts[3]))
     period_label, delta = HISTORY_PERIODS[period_key]
     since_dt = datetime.now(timezone.utc) - delta
 
     chat_id = callback.message.chat.id if callback.message else ADMIN_ID
     await callback.answer("Yukleniyor...")
 
-    if direction == "up":
+    is_upload = mode.startswith("up")
+    is_text_only = mode.endswith("_txt")
+
+    if is_upload:
         rows = await run_db(get_all_uploaded_photos_since, since_dt=since_dt, limit=limit)
         if not rows:
             await bot.send_message(
                 chat_id=chat_id,
                 text=f"{period_label} icinde havuza eklenen fotograf bulunmuyor.",
             )
+            return
+
+        if is_text_only:
+            lines = [f"{period_label} - HAVUZA EKLENEN RESIMLER ({len(rows)} kayit):"]
+            for sub_id, _, caption, status, o_uid, o_user, o_name, created_at in rows:
+                owner_label = fmt_user_with_username(int(o_uid), o_user, o_name) if o_uid is not None else "-"
+                tarih = created_at.strftime("%d.%m %H:%M") if hasattr(created_at, "strftime") else str(created_at)
+                not_part = f" | Not: {caption}" if caption else ""
+                lines.append(f"- #{sub_id} [{status}] [{tarih}] Ekleyen: {owner_label}{not_part}")
+            await _send_chunked_messages(bot, chat_id, lines)
             return
 
         await bot.send_message(
@@ -1516,6 +1960,19 @@ async def cb_gecmis_direction(callback: CallbackQuery, bot: Bot) -> None:
                 chat_id=chat_id,
                 text=f"{period_label} icinde havuzdan cikan fotograf bulunmuyor.",
             )
+            return
+
+        if is_text_only:
+            lines = [f"{period_label} - HAVUZDAN CIKAN RESIMLER ({len(rows)} kayit):"]
+            for _, sub_id, _, caption, r_uid, r_user, r_name, o_uid, o_user, o_name, sent_at in rows:
+                alici_label = fmt_user_with_username(int(r_uid), r_user, r_name) if r_uid is not None else "-"
+                owner_label = fmt_user_with_username(int(o_uid), o_user, o_name) if o_uid is not None else "-"
+                tarih = sent_at.strftime("%d.%m %H:%M") if hasattr(sent_at, "strftime") else str(sent_at)
+                not_part = f" | Not: {caption}" if caption else ""
+                lines.append(
+                    f"- Galeri #{sub_id} [{tarih}] Alan: {alici_label} | Ekleyen: {owner_label}{not_part}"
+                )
+            await _send_chunked_messages(bot, chat_id, lines)
             return
 
         await bot.send_message(
@@ -1551,18 +2008,18 @@ async def cmd_gallery_history(message: Message) -> None:
 
     parts = (message.text or "").strip().split()
     recipient_filter: int | None = None
-    limit = 20
+    limit = DEFAULT_HISTORY_LIMIT
 
     if len(parts) >= 2:
         resolved = await run_db(resolve_user_by_query, parts[1])
         if parts[1].isdigit() and int(parts[1]) < 100000:
-            limit = max(1, min(50, int(parts[1])))
+            limit = clamp_history_limit(int(parts[1]))
         elif resolved is not None:
             recipient_filter = resolved[0]
             if len(parts) >= 3 and parts[2].isdigit():
-                limit = max(1, min(50, int(parts[2])))
+                limit = clamp_history_limit(int(parts[2]))
         else:
-            await message.answer("Kullanici bulunamadi. Ornek: /galerigecmis @kullaniciadi veya /galerigecmis 20")
+            await message.answer("Kullanici bulunamadi. Ornek: /galerigecmis @kullaniciadi veya /galerigecmis 50")
             return
 
     rows = await run_db(get_gallery_history_logs, limit=limit, recipient_user_id=recipient_filter)
@@ -1582,7 +2039,7 @@ async def cmd_gallery_history(message: Message) -> None:
         zaman = sent_at.strftime("%d.%m %H:%M") if hasattr(sent_at, "strftime") else str(sent_at)
         lines.append(f"- [{zaman}] {alici} <- Galeri #{sub_id} (Atan: {gonderen})")
 
-    await message.answer("\n".join(lines))
+    await _send_chunked_messages(bot=message.bot, chat_id=message.chat.id, lines=lines)
 
 
 @router.message(Command("kisigecmis"))
@@ -1601,14 +2058,14 @@ async def cmd_user_gallery_history(message: Message) -> None:
         return
 
     target_uid, target_uname, target_fname = target
-    limit = 15
+    limit = DEFAULT_HISTORY_LIMIT
     if len(parts) >= 3 and parts[2].isdigit():
-        limit = max(1, min(30, int(parts[2])))
+        limit = clamp_history_limit(int(parts[2]))
 
     target_label = fmt_user_with_username(target_uid, target_uname, target_fname)
     await message.answer(
-        f"Kisi: {target_label}\n"
-        "Hangi gecmisi gormek istiyorsun? Havuza eklenen mi, havuzdan alinan mi?",
+        f"Kisi: {target_label} | Limit: {limit}\n"
+        "Hangi gecmisi ve hangi formatta gormek istiyorsun?",
         reply_markup=build_kisi_gecmis_keyboard(target_uid, limit),
     )
 
@@ -1620,13 +2077,18 @@ async def cb_kisi_gecmis_choice(callback: CallbackQuery, bot: Bot) -> None:
         return
 
     parts = (callback.data or "").split(":")
-    if len(parts) != 4 or parts[1] not in ("up", "rec") or not parts[2].isdigit() or not parts[3].isdigit():
+    if (
+        len(parts) != 4
+        or parts[1] not in ("up", "rec", "up_txt", "rec_txt")
+        or not parts[2].isdigit()
+        or not parts[3].isdigit()
+    ):
         await callback.answer("Gecersiz secim.", show_alert=True)
         return
 
     mode = parts[1]
     target_uid = int(parts[2])
-    limit = max(1, min(30, int(parts[3])))
+    limit = clamp_history_limit(int(parts[3]))
 
     resolved = await run_db(resolve_user_by_query, str(target_uid))
     target_label = (
@@ -1638,13 +2100,25 @@ async def cb_kisi_gecmis_choice(callback: CallbackQuery, bot: Bot) -> None:
     chat_id = callback.message.chat.id if callback.message else ADMIN_ID
     await callback.answer("Yukleniyor...")
 
-    if mode == "up":
+    is_upload = mode.startswith("up")
+    is_text_only = mode.endswith("_txt")
+
+    if is_upload:
         uploaded_rows = await run_db(get_photos_uploaded_by_user, owner_user_id=target_uid, limit=limit)
         if not uploaded_rows:
             await bot.send_message(
                 chat_id=chat_id,
                 text=f"{target_label} kullanicisinin havuza ekledigi kayitli fotograf bulunmuyor.",
             )
+            return
+
+        if is_text_only:
+            lines = [f"HAVUZA EKLENEN RESIMLER ({target_label}) - {len(uploaded_rows)} kayit:"]
+            for sub_id, _, caption, status, created_at in uploaded_rows:
+                tarih = created_at.strftime("%d.%m %H:%M") if hasattr(created_at, "strftime") else str(created_at)
+                not_part = f" | Not: {caption}" if caption else ""
+                lines.append(f"- #{sub_id} [{status}] [{tarih}]{not_part}")
+            await _send_chunked_messages(bot, chat_id, lines)
             return
 
         await bot.send_message(
@@ -1675,6 +2149,16 @@ async def cb_kisi_gecmis_choice(callback: CallbackQuery, bot: Bot) -> None:
                 chat_id=chat_id,
                 text=f"{target_label} kullanicisina havuzdan atilan kayitli fotograf bulunmuyor.",
             )
+            return
+
+        if is_text_only:
+            lines = [f"HAVUZDAN ALINAN RESIMLER ({target_label}) - {len(received_rows)} kayit:"]
+            for _, sub_id, _, caption, o_uid, o_user, o_name, sent_at in received_rows:
+                owner_label = fmt_user_with_username(int(o_uid), o_user, o_name) if o_uid is not None else "-"
+                tarih = sent_at.strftime("%d.%m %H:%M") if hasattr(sent_at, "strftime") else str(sent_at)
+                not_part = f" | Not: {caption}" if caption else ""
+                lines.append(f"- Galeri #{sub_id} [{tarih}] Ekleyen: {owner_label}{not_part}")
+            await _send_chunked_messages(bot, chat_id, lines)
             return
 
         await bot.send_message(
@@ -2680,11 +3164,13 @@ async def main() -> None:
     dp.include_router(router)
 
     keep_alive_task = asyncio.create_task(keep_alive_loop())
+    support_digest_task = asyncio.create_task(support_digest_loop(bot))
     try:
         await dp.start_polling(bot, polling_timeout=30)
     finally:
         keep_alive_task.cancel()
-        await asyncio.gather(keep_alive_task, return_exceptions=True)
+        support_digest_task.cancel()
+        await asyncio.gather(keep_alive_task, support_digest_task, return_exceptions=True)
         await bot.session.close()
 
 
