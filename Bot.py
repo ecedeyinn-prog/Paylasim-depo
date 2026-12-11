@@ -32,6 +32,7 @@ PHOTO_REWARD_POINTS = 0.5
 VIDEO_REWARD_POINTS = 1.0
 SHARE_REWARD_POINTS = 2.0
 DAILY_REWARD_POINTS = 1.0
+GALLERY_COST_POINTS = 1.0
 SHARE_COOLDOWN_HOURS = 24
 DAILY_COOLDOWN_HOURS = 24
 DEFAULT_GALLERY_GOAL = 500
@@ -322,6 +323,32 @@ def get_user_points(user_id: int) -> float:
             cur.execute("SELECT points FROM users WHERE user_id = %s;", (user_id,))
             row = cur.fetchone()
             return float(row[0]) if row else 0.0
+
+
+def spend_gallery_points(user_id: int, cost: float = GALLERY_COST_POINTS) -> tuple[bool, float]:
+    if cost <= 0:
+        return True, get_user_points(user_id)
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE users
+                SET points = points - %s,
+                    updated_at = NOW()
+                WHERE user_id = %s
+                  AND points >= %s
+                RETURNING points;
+                """,
+                (cost, user_id, cost),
+            )
+            updated = cur.fetchone()
+            if updated:
+                return True, float(updated[0])
+
+            cur.execute("SELECT points FROM users WHERE user_id = %s;", (user_id,))
+            row = cur.fetchone()
+            current = float(row[0]) if row else 0.0
+            return False, current
 
 
 def adjust_user_points(user_id: int, delta: float) -> float:
@@ -1139,6 +1166,7 @@ async def cmd_start(message: Message) -> None:
     await message.answer(
         "Bot aktif.\n"
         f"Onaylanan fotograf: +{fmt_pts(PHOTO_REWARD_POINTS)} puan | Onaylanan video: +{fmt_pts(VIDEO_REWARD_POINTS)} puan.\n"
+        f"Galeri cekim ucreti: -{fmt_pts(GALLERY_COST_POINTS)} puan (/galeri).\n"
         "Komutlari gormek icin /yardim yazabilirsin."
     )
 
@@ -1153,7 +1181,7 @@ async def cmd_help(message: Message) -> None:
         "/puan - Kullanicinin guncel puanini gosterir\n"
         "/durum - Bekleyen, onaylanan ve reddedilen gonderi sayilarini gosterir\n"
         "/top - En yuksek puanli kullanicilari sirali listeler\n"
-        "/galeri - Onaylanmis gorseller arasindan rastgele bir resim gosterir\n"
+        f"/galeri - {fmt_pts(GALLERY_COST_POINTS)} puan karsiligi onaylanmis gorsellerden rastgele bir resim gosterir\n"
         "/hedef - Galerideki mevcut onayli gorsel sayisini ve belirlenen hedefe kalan miktari gosterir\n"
         "/profil - Kullanicinin puan, siralama ve gonderi istatistiklerini ozetler\n"
         "/gonderilerim - Kullanicinin gonderdigi icerikleri ID ve durumlariyla listeler\n"
@@ -1273,7 +1301,6 @@ async def cmd_user_gallery_history(message: Message, bot: Bot) -> None:
     received_rows = get_photos_sent_to_user(recipient_user_id=target_uid, limit=limit)
     uploaded_rows = get_photos_uploaded_by_user(owner_user_id=target_uid, limit=limit)
 
-    # 1. EKRAN: Havuzdan Aldiklari Resimler
     await message.answer(
         f"EKRAN 1/2 - HAVUZDAN ALDIGI RESIMLER\n"
         f"Kisi: {target_label}\n"
@@ -1302,7 +1329,6 @@ async def cmd_user_gallery_history(message: Message, bot: Bot) -> None:
             except Exception as exc:
                 logger.warning("Kisi gecmisi (aldigi) fotografi (#%s) gonderilemedi: %s", sub_id, exc)
 
-    # 2. EKRAN: Havuza Ekledikleri Resimler
     await message.answer(
         f"EKRAN 2/2 - HAVUZA EKLEDIGI RESIMLER\n"
         f"Kisi: {target_label}\n"
@@ -1405,6 +1431,7 @@ async def cmd_rules(message: Message) -> None:
         "Galeri ve Puan Kurallari:\n"
         f"- Onaylanan fotograf: +{fmt_pts(PHOTO_REWARD_POINTS)} puan\n"
         f"- Onaylanan video: +{fmt_pts(VIDEO_REWARD_POINTS)} puan\n"
+        f"- /galeri cekim ucreti: -{fmt_pts(GALLERY_COST_POINTS)} puan\n"
         f"- Gunluk odul (/gunluk): +{fmt_pts(DAILY_REWARD_POINTS)} puan (24 saatte 1)\n"
         f"- Grup paylasimi (/paylas): +{fmt_pts(SHARE_REWARD_POINTS)} puan (24 saatte 1)\n"
         f"- Galeri hedefi: {goal} onayli fotograf\n"
@@ -1439,21 +1466,41 @@ async def cmd_gallery(message: Message, bot: Bot) -> None:
         message.from_user.full_name,
     )
 
+    if get_approved_photo_count() == 0:
+        await message.answer("Galeride henuz onaylanmis fotograf bulunmuyor.")
+        return
+
+    paid, remaining_pts = spend_gallery_points(message.from_user.id, GALLERY_COST_POINTS)
+    if not paid:
+        await message.answer(
+            f"/galeri kullanmak icin en az {fmt_pts(GALLERY_COST_POINTS)} puan gerekli.\n"
+            f"Mevcut puanin: {fmt_pts(remaining_pts)}"
+        )
+        return
+
     item = get_random_approved_photo(recipient_user_id=message.from_user.id)
     if not item:
+        adjust_user_points(message.from_user.id, GALLERY_COST_POINTS)
         await message.answer("Galeride henuz onaylanmis fotograf bulunmuyor.")
         return
 
     sub_id, file_id, caption = item
-    text = f"Galeri #{sub_id}" + (f"\n{caption}" if caption else "")
-
-    await bot.send_photo(
-        chat_id=message.chat.id,
-        photo=file_id,
-        caption=text,
-        protect_content=True,
+    text = (
+        f"Galeri #{sub_id} (-{fmt_pts(GALLERY_COST_POINTS)} puan | Kalan: {fmt_pts(remaining_pts)})"
+        + (f"\n{caption}" if caption else "")
     )
-    record_gallery_sent(recipient_user_id=message.from_user.id, submission_id=sub_id)
+
+    try:
+        await bot.send_photo(
+            chat_id=message.chat.id,
+            photo=file_id,
+            caption=text,
+            protect_content=True,
+        )
+        record_gallery_sent(recipient_user_id=message.from_user.id, submission_id=sub_id)
+    except Exception:
+        adjust_user_points(message.from_user.id, GALLERY_COST_POINTS)
+        raise
 
 
 @router.message(Command("profil"))
