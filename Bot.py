@@ -7,6 +7,7 @@ import re
 import threading
 
 from aiogram import Bot, Dispatcher, F, Router
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 import psycopg
@@ -45,6 +46,10 @@ HISTORY_PERIODS: dict[str, tuple[str, timedelta]] = {
 }
 
 router = Router()
+
+
+async def run_db(func, *args, **kwargs):
+    return await asyncio.to_thread(func, *args, **kwargs)
 
 
 def fmt_pts(value: float) -> str:
@@ -91,7 +96,7 @@ def _start_health_server() -> None:
 
 
 def get_db_connection():
-    return psycopg.connect(DATABASE_URL, autocommit=True, connect_timeout=15)
+    return psycopg.connect(DATABASE_URL, autocommit=True, connect_timeout=10)
 
 
 def _parse_channel_id(raw: str | None) -> int | None:
@@ -1100,8 +1105,9 @@ async def approve_single_submission(
     submission_id: int,
     notify_user: bool = True,
 ) -> tuple[bool, float, bool]:
-    ok, target_user_id, media_type, file_id, caption, reward = approve_submission_and_get_media(
-        submission_id
+    ok, target_user_id, media_type, file_id, caption, reward = await run_db(
+        approve_submission_and_get_media,
+        submission_id,
     )
     if not ok:
         return False, 0.0, False
@@ -1147,7 +1153,7 @@ async def publish_to_channel(
     file_id: str | None,
     caption: str | None,
 ) -> bool:
-    channel_id = get_target_channel_id()
+    channel_id = await run_db(get_target_channel_id)
     if not channel_id or not file_id:
         return False
 
@@ -1159,6 +1165,7 @@ async def publish_to_channel(
                 video=file_id,
                 caption=channel_caption,
                 protect_content=True,
+                request_timeout=180,
             )
         else:
             await bot.send_photo(
@@ -1268,12 +1275,13 @@ def build_share_keyboard() -> InlineKeyboardMarkup:
 async def cmd_start(message: Message) -> None:
     if not message.from_user:
         return
-    upsert_user(
+    await run_db(
+        upsert_user,
         message.from_user.id,
         message.from_user.username,
         message.from_user.full_name,
     )
-    if is_user_banned(message.from_user.id):
+    if await run_db(is_user_banned, message.from_user.id):
         await message.answer("Hesabin bot kullanimina kapatilmistir.")
         return
     await message.answer(
@@ -1333,9 +1341,9 @@ async def cmd_help(message: Message) -> None:
 async def cmd_stats(message: Message) -> None:
     if not message.from_user or message.from_user.id != ADMIN_ID:
         return
-    stats = get_bot_stats()
-    channel_id = get_target_channel_id()
-    goal = get_gallery_goal()
+    stats = await run_db(get_bot_stats)
+    channel_id = await run_db(get_target_channel_id)
+    goal = await run_db(get_gallery_goal)
     await message.answer(
         "Bot Istatistikleri:\n"
         f"- Toplam kullanici: {stats['total_users']} (Yasakli: {stats['banned_users']})\n"
@@ -1388,12 +1396,6 @@ async def cb_gecmis_period(callback: CallbackQuery) -> None:
             "Hangi gecmisi gormek istiyorsun? Havuza eklenen mi, havuzdan cikan mi?",
             reply_markup=build_gecmis_direction_keyboard(period_key, limit),
         )
-    else:
-        await callback.message.answer(
-            f"Zaman araligi: {period_label}\n"
-            "Hangi gecmisi gormek istiyorsun? Havuza eklenen mi, havuzdan cikan mi?",
-            reply_markup=build_gecmis_direction_keyboard(period_key, limit),
-        )
 
 
 @router.callback_query(F.data.startswith("gh_d:"))
@@ -1422,7 +1424,7 @@ async def cb_gecmis_direction(callback: CallbackQuery, bot: Bot) -> None:
     await callback.answer("Yukleniyor...")
 
     if direction == "up":
-        rows = get_all_uploaded_photos_since(since_dt=since_dt, limit=limit)
+        rows = await run_db(get_all_uploaded_photos_since, since_dt=since_dt, limit=limit)
         if not rows:
             await bot.send_message(
                 chat_id=chat_id,
@@ -1453,7 +1455,7 @@ async def cb_gecmis_direction(callback: CallbackQuery, bot: Bot) -> None:
             except Exception as exc:
                 logger.warning("Gecmis (havuza eklenen) fotografi (#%s) gonderilemedi: %s", sub_id, exc)
     else:
-        rows = get_all_sent_photos_since(since_dt=since_dt, limit=limit)
+        rows = await run_db(get_all_sent_photos_since, since_dt=since_dt, limit=limit)
         if not rows:
             await bot.send_message(
                 chat_id=chat_id,
@@ -1497,7 +1499,7 @@ async def cmd_gallery_history(message: Message) -> None:
     limit = 20
 
     if len(parts) >= 2:
-        resolved = resolve_user_by_query(parts[1])
+        resolved = await run_db(resolve_user_by_query, parts[1])
         if parts[1].isdigit() and int(parts[1]) < 100000:
             limit = max(1, min(50, int(parts[1])))
         elif resolved is not None:
@@ -1508,7 +1510,7 @@ async def cmd_gallery_history(message: Message) -> None:
             await message.answer("Kullanici bulunamadi. Ornek: /galerigecmis @kullaniciadi veya /galerigecmis 20")
             return
 
-    rows = get_gallery_history_logs(limit=limit, recipient_user_id=recipient_filter)
+    rows = await run_db(get_gallery_history_logs, limit=limit, recipient_user_id=recipient_filter)
     if not rows:
         await message.answer("Kayitli galeri gonderim gecmisi bulunamadi.")
         return
@@ -1538,7 +1540,7 @@ async def cmd_user_gallery_history(message: Message) -> None:
         await message.answer("Kullanim: /kisigecmis <kullanici_adi|id> [adet]")
         return
 
-    target = resolve_user_by_query(parts[1])
+    target = await run_db(resolve_user_by_query, parts[1])
     if target is None:
         await message.answer("Bu kullanici adi veya ID ile kayit bulunamadi.")
         return
@@ -1571,7 +1573,7 @@ async def cb_kisi_gecmis_choice(callback: CallbackQuery, bot: Bot) -> None:
     target_uid = int(parts[2])
     limit = max(1, min(30, int(parts[3])))
 
-    resolved = resolve_user_by_query(str(target_uid))
+    resolved = await run_db(resolve_user_by_query, str(target_uid))
     target_label = (
         fmt_user_with_username(resolved[0], resolved[1], resolved[2])
         if resolved is not None
@@ -1582,7 +1584,7 @@ async def cb_kisi_gecmis_choice(callback: CallbackQuery, bot: Bot) -> None:
     await callback.answer("Yukleniyor...")
 
     if mode == "up":
-        uploaded_rows = get_photos_uploaded_by_user(owner_user_id=target_uid, limit=limit)
+        uploaded_rows = await run_db(get_photos_uploaded_by_user, owner_user_id=target_uid, limit=limit)
         if not uploaded_rows:
             await bot.send_message(
                 chat_id=chat_id,
@@ -1612,7 +1614,7 @@ async def cb_kisi_gecmis_choice(callback: CallbackQuery, bot: Bot) -> None:
             except Exception as exc:
                 logger.warning("Kisi gecmisi (eklenen) fotografi (#%s) gonderilemedi: %s", sub_id, exc)
     else:
-        received_rows = get_photos_sent_to_user(recipient_user_id=target_uid, limit=limit)
+        received_rows = await run_db(get_photos_sent_to_user, recipient_user_id=target_uid, limit=limit)
         if not received_rows:
             await bot.send_message(
                 chat_id=chat_id,
@@ -1656,7 +1658,7 @@ async def cmd_who_submitted(message: Message, bot: Bot) -> None:
         return
 
     sub_id = int(parts[1])
-    sub_row = get_submission_owner_info(sub_id)
+    sub_row = await run_db(get_submission_owner_info, sub_id)
     if not sub_row:
         await message.answer(f"#{sub_id} numarali gonderi bulunamadi.")
         return
@@ -1677,7 +1679,7 @@ async def cmd_who_submitted(message: Message, bot: Bot) -> None:
     if media_type == "photo" and file_id:
         await bot.send_photo(chat_id=ADMIN_ID, photo=file_id, caption=info_text[:1024])
     elif media_type == "video" and file_id:
-        await bot.send_video(chat_id=ADMIN_ID, video=file_id, caption=info_text[:1024])
+        await bot.send_video(chat_id=ADMIN_ID, video=file_id, caption=info_text[:1024], request_timeout=180)
     else:
         await message.answer(info_text)
 
@@ -1687,7 +1689,7 @@ async def cmd_delete_requests_photos(message: Message, bot: Bot) -> None:
     if not message.from_user or message.from_user.id != ADMIN_ID:
         return
 
-    rows = get_pending_delete_photos(limit=25)
+    rows = await run_db(get_pending_delete_photos, limit=25)
     if not rows:
         await message.answer("Silinmek istenen bekleyen fotograf bulunmuyor.")
         return
@@ -1715,7 +1717,7 @@ async def cmd_delete_requests_photos(message: Message, bot: Bot) -> None:
 
 @router.message(Command("kurallar"))
 async def cmd_rules(message: Message) -> None:
-    goal = get_gallery_goal()
+    goal = await run_db(get_gallery_goal)
     await message.answer(
         "Galeri ve Puan Kurallari:\n"
         f"- Onaylanan fotograf: +{fmt_pts(PHOTO_REWARD_POINTS)} puan\n"
@@ -1730,8 +1732,8 @@ async def cmd_rules(message: Message) -> None:
 
 @router.message(Command("hedef"))
 async def cmd_goal(message: Message) -> None:
-    current = get_approved_photo_count()
-    goal = get_gallery_goal()
+    current = await run_db(get_approved_photo_count)
+    goal = await run_db(get_gallery_goal)
     remaining = max(0, goal - current)
     pct = min(100.0, (current / goal) * 100.0) if goal > 0 else 0.0
     await message.answer(
@@ -1745,21 +1747,22 @@ async def cmd_goal(message: Message) -> None:
 async def cmd_gallery(message: Message, bot: Bot) -> None:
     if not message.from_user:
         return
-    if is_user_banned(message.from_user.id):
+    if await run_db(is_user_banned, message.from_user.id):
         await message.answer("Hesabin bot kullanimina kapatilmistir.")
         return
 
-    upsert_user(
+    await run_db(
+        upsert_user,
         message.from_user.id,
         message.from_user.username,
         message.from_user.full_name,
     )
 
-    if get_approved_photo_count() == 0:
+    if await run_db(get_approved_photo_count) == 0:
         await message.answer("Galeride henuz onaylanmis fotograf bulunmuyor.")
         return
 
-    paid, remaining_pts = spend_gallery_points(message.from_user.id, GALLERY_COST_POINTS)
+    paid, remaining_pts = await run_db(spend_gallery_points, message.from_user.id, GALLERY_COST_POINTS)
     if not paid:
         await message.answer(
             f"/galeri kullanmak icin en az {fmt_pts(GALLERY_COST_POINTS)} puan gerekli.\n"
@@ -1767,9 +1770,9 @@ async def cmd_gallery(message: Message, bot: Bot) -> None:
         )
         return
 
-    item = get_random_approved_photo(recipient_user_id=message.from_user.id)
+    item = await run_db(get_random_approved_photo, recipient_user_id=message.from_user.id)
     if not item:
-        adjust_user_points(message.from_user.id, GALLERY_COST_POINTS)
+        await run_db(adjust_user_points, message.from_user.id, GALLERY_COST_POINTS)
         await message.answer("Galeride henuz onaylanmis fotograf bulunmuyor.")
         return
 
@@ -1786,9 +1789,9 @@ async def cmd_gallery(message: Message, bot: Bot) -> None:
             caption=text,
             protect_content=True,
         )
-        record_gallery_sent(recipient_user_id=message.from_user.id, submission_id=sub_id)
+        await run_db(record_gallery_sent, recipient_user_id=message.from_user.id, submission_id=sub_id)
     except Exception:
-        adjust_user_points(message.from_user.id, GALLERY_COST_POINTS)
+        await run_db(adjust_user_points, message.from_user.id, GALLERY_COST_POINTS)
         raise
 
 
@@ -1796,14 +1799,15 @@ async def cmd_gallery(message: Message, bot: Bot) -> None:
 async def cmd_profile(message: Message) -> None:
     if not message.from_user:
         return
-    upsert_user(
+    await run_db(
+        upsert_user,
         message.from_user.id,
         message.from_user.username,
         message.from_user.full_name,
     )
-    pts = get_user_points(message.from_user.id)
-    rank, total_users = get_user_rank(message.from_user.id)
-    pending_cnt, approved_cnt, rejected_cnt = get_user_submission_counts(message.from_user.id)
+    pts = await run_db(get_user_points, message.from_user.id)
+    rank, total_users = await run_db(get_user_rank, message.from_user.id)
+    pending_cnt, approved_cnt, rejected_cnt = await run_db(get_user_submission_counts, message.from_user.id)
     rank_str = f"#{rank}/{total_users}" if rank else "-"
     await message.answer(
         f"Profil Ozeti ({message.from_user.full_name}):\n"
@@ -1817,12 +1821,13 @@ async def cmd_profile(message: Message) -> None:
 async def cmd_my_submissions(message: Message) -> None:
     if not message.from_user:
         return
-    upsert_user(
+    await run_db(
+        upsert_user,
         message.from_user.id,
         message.from_user.username,
         message.from_user.full_name,
     )
-    rows = get_user_submissions(message.from_user.id, limit=10)
+    rows = await run_db(get_user_submissions, message.from_user.id, limit=10)
     if not rows:
         await message.answer("Henuz gonderin bulunmuyor.")
         return
@@ -1836,15 +1841,16 @@ async def cmd_my_submissions(message: Message) -> None:
 async def cmd_daily(message: Message) -> None:
     if not message.from_user:
         return
-    if is_user_banned(message.from_user.id):
+    if await run_db(is_user_banned, message.from_user.id):
         await message.answer("Hesabin bot kullanimina kapatilmistir.")
         return
-    upsert_user(
+    await run_db(
+        upsert_user,
         message.from_user.id,
         message.from_user.username,
         message.from_user.full_name,
     )
-    _, _, status_msg = claim_daily_reward(message.from_user.id)
+    _, _, status_msg = await run_db(claim_daily_reward, message.from_user.id)
     await message.answer(status_msg)
 
 
@@ -1852,10 +1858,11 @@ async def cmd_daily(message: Message) -> None:
 async def cmd_share(message: Message) -> None:
     if not message.from_user:
         return
-    if is_user_banned(message.from_user.id):
+    if await run_db(is_user_banned, message.from_user.id):
         await message.answer("Hesabin bot kullanimina kapatilmistir.")
         return
-    upsert_user(
+    await run_db(
+        upsert_user,
         message.from_user.id,
         message.from_user.username,
         message.from_user.full_name,
@@ -1872,15 +1879,16 @@ async def cmd_share(message: Message) -> None:
 async def cb_claim_share(callback: CallbackQuery) -> None:
     if not callback.from_user:
         return
-    if is_user_banned(callback.from_user.id):
+    if await run_db(is_user_banned, callback.from_user.id):
         await callback.answer("Hesabin bot kullanimina kapatilmistir.", show_alert=True)
         return
-    upsert_user(
+    await run_db(
+        upsert_user,
         callback.from_user.id,
         callback.from_user.username,
         callback.from_user.full_name,
     )
-    _, _, status_msg = claim_share_reward(callback.from_user.id)
+    _, _, status_msg = await run_db(claim_share_reward, callback.from_user.id)
     await callback.answer(status_msg, show_alert=True)
 
 
@@ -1888,10 +1896,11 @@ async def cb_claim_share(callback: CallbackQuery) -> None:
 async def cmd_request_delete_photo(message: Message, bot: Bot) -> None:
     if not message.from_user:
         return
-    if is_user_banned(message.from_user.id):
+    if await run_db(is_user_banned, message.from_user.id):
         await message.answer("Hesabin bot kullanimina kapatilmistir.")
         return
-    upsert_user(
+    await run_db(
+        upsert_user,
         message.from_user.id,
         message.from_user.username,
         message.from_user.full_name,
@@ -1909,13 +1918,14 @@ async def cmd_request_delete_photo(message: Message, bot: Bot) -> None:
         return
 
     sub_id = int(parts[1])
-    sub = get_submission_for_user(sub_id, message.from_user.id)
+    sub = await run_db(get_submission_for_user, sub_id, message.from_user.id)
     if not sub:
         await message.answer("Bu ID ile sana ait bir gonderi bulunamadi.")
         return
 
     _, media_type, file_id, status = sub
-    req_id = create_delete_request(
+    req_id = await run_db(
+        create_delete_request,
         submission_id=sub_id,
         requester_user_id=message.from_user.id,
         reason=reason,
@@ -1941,7 +1951,12 @@ async def cmd_request_delete_photo(message: Message, bot: Bot) -> None:
                 reply_markup=build_delete_request_keyboard(req_id),
             )
         elif media_type == "video" and file_id:
-            await bot.send_video(chat_id=ADMIN_ID, video=file_id, caption=admin_msg[:1024])
+            await bot.send_video(
+                chat_id=ADMIN_ID,
+                video=file_id,
+                caption=admin_msg[:1024],
+                request_timeout=180,
+            )
         else:
             await bot.send_message(chat_id=ADMIN_ID, text=admin_msg)
         await message.answer(f"Gonderi #{sub_id} icin silme istegin (Talep #{req_id}) admine iletildi.")
@@ -1954,12 +1969,13 @@ async def cmd_request_delete_photo(message: Message, bot: Bot) -> None:
 async def cmd_points(message: Message) -> None:
     if not message.from_user:
         return
-    upsert_user(
+    await run_db(
+        upsert_user,
         message.from_user.id,
         message.from_user.username,
         message.from_user.full_name,
     )
-    pts = get_user_points(message.from_user.id)
+    pts = await run_db(get_user_points, message.from_user.id)
     await message.answer(f"Guncel puanin: {fmt_pts(pts)}")
 
 
@@ -1967,12 +1983,13 @@ async def cmd_points(message: Message) -> None:
 async def cmd_status(message: Message) -> None:
     if not message.from_user:
         return
-    upsert_user(
+    await run_db(
+        upsert_user,
         message.from_user.id,
         message.from_user.username,
         message.from_user.full_name,
     )
-    pending_cnt, approved_cnt, rejected_cnt = get_user_submission_counts(message.from_user.id)
+    pending_cnt, approved_cnt, rejected_cnt = await run_db(get_user_submission_counts, message.from_user.id)
     await message.answer(
         f"Gonderi Durumun:\n"
         f"- Bekleyen: {pending_cnt}\n"
@@ -1983,7 +2000,7 @@ async def cmd_status(message: Message) -> None:
 
 @router.message(Command("top"))
 async def cmd_top(message: Message) -> None:
-    top_rows = get_top_users(10)
+    top_rows = await run_db(get_top_users, 10)
     if not top_rows:
         await message.answer("Henuz puan kaydi bulunmuyor.")
         return
@@ -1999,7 +2016,7 @@ async def cmd_top(message: Message) -> None:
 async def cmd_pending_list(message: Message) -> None:
     if not message.from_user or message.from_user.id != ADMIN_ID:
         return
-    rows = get_pending_submissions(limit=20)
+    rows = await run_db(get_pending_submissions, limit=20)
     if not rows:
         await message.answer("Onay bekleyen gonderi bulunmuyor.")
         return
@@ -2017,7 +2034,7 @@ async def cmd_set_channel(message: Message) -> None:
         return
     parts = (message.text or "").strip().split()
     if len(parts) != 2:
-        current = get_target_channel_id()
+        current = await run_db(get_target_channel_id)
         await message.answer(
             f"Mevcut kanal ID: {current or 'Ayarlanmamis'}\n"
             "Kullanim: /kanalayar -1001234567890 veya /kanalayar kapat"
@@ -2026,7 +2043,7 @@ async def cmd_set_channel(message: Message) -> None:
 
     arg = parts[1].lower()
     if arg in ("kapat", "off", "none", "0"):
-        set_target_channel_id(None)
+        await run_db(set_target_channel_id, None)
         await message.answer("Kanala otomatik paylasim kapatildi.")
         return
 
@@ -2035,7 +2052,7 @@ async def cmd_set_channel(message: Message) -> None:
         await message.answer("Gecersiz kanal ID. Ornek: /kanalayar -1001234567890")
         return
 
-    set_target_channel_id(parsed)
+    await run_db(set_target_channel_id, parsed)
     await message.answer(f"Onaylanan gonderilerin gidecegi kanal ayarlandi: {parsed}")
 
 
@@ -2048,7 +2065,7 @@ async def cmd_photos(message: Message, bot: Bot) -> None:
     if len(parts) >= 2 and parts[1].isdigit():
         limit = max(1, min(50, int(parts[1])))
 
-    rows = get_photos_for_admin(limit=limit, only_pending=False)
+    rows = await run_db(get_photos_for_admin, limit=limit, only_pending=False)
     if not rows:
         await message.answer("Veritabaninda kayitli fotograf bulunmuyor.")
         return
@@ -2078,7 +2095,7 @@ async def cmd_pending_photos(message: Message, bot: Bot) -> None:
     if not message.from_user or message.from_user.id != ADMIN_ID:
         return
 
-    rows = get_pending_media_for_admin(limit=25)
+    rows = await run_db(get_pending_media_for_admin, limit=25)
     if not rows:
         await message.answer("Onay bekleyen fotograf veya video bulunmuyor.")
         return
@@ -2099,6 +2116,7 @@ async def cmd_pending_photos(message: Message, bot: Bot) -> None:
                     video=file_id,
                     caption=info_caption[:1024],
                     reply_markup=build_moderation_keyboard(int(sub_id), "video"),
+                    request_timeout=180,
                 )
             else:
                 await bot.send_photo(
@@ -2139,7 +2157,7 @@ async def cmd_bulk_approve(message: Message, bot: Bot) -> None:
     arg_str = raw_args[1].strip() if len(raw_args) > 1 else ""
 
     if not arg_str:
-        target_ids = get_pending_submission_ids(limit=10)
+        target_ids = await run_db(get_pending_submission_ids, limit=10)
     else:
         tokens = re.findall(r"\d+", arg_str)
         if not tokens:
@@ -2147,7 +2165,7 @@ async def cmd_bulk_approve(message: Message, bot: Bot) -> None:
             return
         if len(tokens) == 1 and " " not in arg_str and "," not in arg_str:
             count = max(1, min(100, int(tokens[0])))
-            target_ids = get_pending_submission_ids(limit=count)
+            target_ids = await run_db(get_pending_submission_ids, limit=count)
         else:
             seen_ids: set[int] = set()
             target_ids = []
@@ -2191,7 +2209,7 @@ async def cmd_reject_by_id(message: Message, bot: Bot) -> None:
         return
 
     submission_id = int(parts[1])
-    ok, target_user_id = reject_submission(submission_id)
+    ok, target_user_id = await run_db(reject_submission, submission_id)
     if not ok:
         await message.answer("Gonderi bulunamadi veya zaten islenmis.")
         return
@@ -2221,7 +2239,7 @@ async def cmd_add_points(message: Message, bot: Bot) -> None:
         return
 
     target_user_id = int(parts[1])
-    new_pts = adjust_user_points(target_user_id, amount)
+    new_pts = await run_db(adjust_user_points, target_user_id, amount)
     amt_str = fmt_pts(amount)
     new_str = fmt_pts(new_pts)
     try:
@@ -2248,7 +2266,7 @@ async def cmd_remove_points(message: Message, bot: Bot) -> None:
         return
 
     target_user_id = int(parts[1])
-    new_pts = adjust_user_points(target_user_id, -amount)
+    new_pts = await run_db(adjust_user_points, target_user_id, -amount)
     amt_str = fmt_pts(amount)
     new_str = fmt_pts(new_pts)
     try:
@@ -2269,7 +2287,7 @@ async def cmd_reset_points(message: Message) -> None:
     if len(parts) != 2 or parts[1].lower() != "onay":
         await message.answer("Tum puanlari sifirlamak icin: /sifirla onay")
         return
-    count = reset_all_points()
+    count = await run_db(reset_all_points)
     await message.answer(f"{count} kullanicinin puani 0 olarak sifirlandi.")
 
 
@@ -2284,7 +2302,7 @@ async def cmd_broadcast(message: Message, bot: Bot) -> None:
         return
 
     announcement = parts[1].strip()
-    user_ids = get_all_user_ids()
+    user_ids = await run_db(get_all_user_ids)
     sent = 0
     for uid in user_ids:
         try:
@@ -2308,7 +2326,7 @@ async def cmd_ban_user(message: Message) -> None:
     if uid == ADMIN_ID:
         await message.answer("Admin kullanicisi yasaklanamaz.")
         return
-    set_user_ban(uid, True)
+    await run_db(set_user_ban, uid, True)
     await message.answer(f"{uid} ID'li kullanici yasaklandi.")
 
 
@@ -2321,18 +2339,55 @@ async def cmd_unban_user(message: Message) -> None:
         await message.answer("Kullanim: /yasakkaldir <kullanici_id>")
         return
     uid = int(parts[1])
-    set_user_ban(uid, False)
+    await run_db(set_user_ban, uid, False)
     await message.answer(f"{uid} ID'li kullanicinin yasagi kaldirildi.")
+
+
+async def _forward_media_to_admin(
+    bot: Bot,
+    submission_id: int,
+    media_type: str,
+    file_id: str,
+    admin_text: str,
+    user_chat_id: int,
+) -> None:
+    try:
+        if media_type == "photo":
+            await bot.send_photo(
+                chat_id=ADMIN_ID,
+                photo=file_id,
+                caption=admin_text[:1024],
+                reply_markup=build_moderation_keyboard(submission_id, "photo"),
+            )
+        else:
+            await bot.send_video(
+                chat_id=ADMIN_ID,
+                video=file_id,
+                caption=admin_text[:1024],
+                reply_markup=build_moderation_keyboard(submission_id, "video"),
+                request_timeout=180,
+            )
+    except Exception as exc:
+        logger.exception("Admin mesaj gonderim hatasi (#%s): %s", submission_id, exc)
+        try:
+            await bot.send_message(
+                chat_id=user_chat_id,
+                text=f"Gonderin #{submission_id} kaydedildi ancak admine iletilirken gecikme/hata olustu.",
+            )
+        except Exception:
+            pass
 
 
 @router.message(F.photo | F.video)
 async def handle_media(message: Message, bot: Bot) -> None:
     if not message.from_user:
         return
-    if is_user_banned(message.from_user.id):
+    if await run_db(is_user_banned, message.from_user.id):
         await message.answer("Hesabin bot kullanimina kapatilmistir.")
         return
-    upsert_user(
+
+    await run_db(
+        upsert_user,
         message.from_user.id,
         message.from_user.username,
         message.from_user.full_name,
@@ -2347,7 +2402,8 @@ async def handle_media(message: Message, bot: Bot) -> None:
     else:
         return
 
-    submission_id = create_submission(
+    submission_id = await run_db(
+        create_submission,
         user_id=message.from_user.id,
         media_type=media_type,
         file_id=file_id,
@@ -2366,25 +2422,17 @@ async def handle_media(message: Message, bot: Bot) -> None:
         f"Aciklama: {message.caption or '-'}"
     )
 
-    try:
-        if media_type == "photo":
-            await bot.send_photo(
-                chat_id=ADMIN_ID,
-                photo=file_id,
-                caption=admin_text[:1024],
-                reply_markup=build_moderation_keyboard(submission_id, "photo"),
-            )
-        else:
-            await bot.send_video(
-                chat_id=ADMIN_ID,
-                video=file_id,
-                caption=admin_text[:1024],
-                reply_markup=build_moderation_keyboard(submission_id, "video"),
-            )
-        await message.answer(f"Gonderin #{submission_id} alindi ve admin onayina iletildi.")
-    except Exception as exc:
-        logger.exception("Admin mesaj gonderim hatasi: %s", exc)
-        await message.answer("Gonderi kaydedildi ancak admine iletilirken bir sorun olustu.")
+    await message.answer(f"Gonderin #{submission_id} alindi ve admin onayina iletiliyor.")
+    asyncio.create_task(
+        _forward_media_to_admin(
+            bot=bot,
+            submission_id=submission_id,
+            media_type=media_type,
+            file_id=file_id,
+            admin_text=admin_text,
+            user_chat_id=message.chat.id,
+        )
+    )
 
 
 @router.callback_query(F.data.startswith("approve:"))
@@ -2400,7 +2448,8 @@ async def cb_approve(callback: CallbackQuery, bot: Bot) -> None:
 
     submission_id = int(parts[1])
     parsed_reward = _parse_float(parts[2])
-    ok, target_user_id, media_type, file_id, caption, reward = approve_submission_and_get_media(
+    ok, target_user_id, media_type, file_id, caption, reward = await run_db(
+        approve_submission_and_get_media,
         submission_id,
         custom_reward=parsed_reward if parsed_reward is not None else None,
     )
@@ -2440,7 +2489,7 @@ async def cb_reject(callback: CallbackQuery, bot: Bot) -> None:
         return
 
     submission_id = int(parts[1])
-    ok, target_user_id = reject_submission(submission_id)
+    ok, target_user_id = await run_db(reject_submission, submission_id)
 
     if not ok:
         await callback.answer("Bu gonderi zaten islenmis veya bulunamadi.", show_alert=True)
@@ -2475,7 +2524,11 @@ async def cb_delete_request_action(callback: CallbackQuery, bot: Bot) -> None:
 
     action, req_id = parts[0], int(parts[1])
     approve_delete = action == "delapprove"
-    ok, result_msg, sub_id, requester_id = resolve_delete_request(req_id, approve_delete=approve_delete)
+    ok, result_msg, sub_id, requester_id = await run_db(
+        resolve_delete_request,
+        req_id,
+        approve_delete=approve_delete,
+    )
     if not ok:
         await callback.answer(result_msg, show_alert=True)
         return
@@ -2501,11 +2554,12 @@ async def cb_delete_request_action(callback: CallbackQuery, bot: Bot) -> None:
 
 
 async def main() -> None:
-    init_db()
-    bot = Bot(token=BOT_TOKEN)
+    await run_db(init_db)
+    session = AiohttpSession(timeout=180)
+    bot = Bot(token=BOT_TOKEN, session=session)
     dp = Dispatcher()
     dp.include_router(router)
-    await dp.start_polling(bot)
+    await dp.start_polling(bot, polling_timeout=30)
 
 
 if __name__ == "__main__":
