@@ -37,6 +37,13 @@ SHARE_COOLDOWN_HOURS = 24
 DAILY_COOLDOWN_HOURS = 24
 DEFAULT_GALLERY_GOAL = 500
 
+HISTORY_PERIODS: dict[str, tuple[str, timedelta]] = {
+    "10m": ("Son 10 Dakika", timedelta(minutes=10)),
+    "1h": ("Son 1 Saat", timedelta(hours=1)),
+    "2h": ("Son 2 Saat", timedelta(hours=2)),
+    "1d": ("Son 1 Gun", timedelta(days=1)),
+}
+
 router = Router()
 
 
@@ -806,6 +813,63 @@ def get_photos_uploaded_by_user(owner_user_id: int, limit: int = 15) -> list[tup
             return cur.fetchall()
 
 
+def get_all_uploaded_photos_since(since_dt: datetime, limit: int = 20) -> list[tuple]:
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    s.id,
+                    s.file_id,
+                    s.caption,
+                    s.status,
+                    s.user_id,
+                    u.username,
+                    u.full_name,
+                    s.created_at
+                FROM submissions s
+                LEFT JOIN users u ON u.user_id = s.user_id
+                WHERE s.media_type = 'photo'
+                  AND s.created_at >= %s
+                ORDER BY s.id DESC
+                LIMIT %s;
+                """,
+                (since_dt, limit),
+            )
+            return cur.fetchall()
+
+
+def get_all_sent_photos_since(since_dt: datetime, limit: int = 20) -> list[tuple]:
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    g.id,
+                    g.submission_id,
+                    s.file_id,
+                    s.caption,
+                    g.recipient_user_id,
+                    ru.username,
+                    ru.full_name,
+                    s.user_id,
+                    ou.username,
+                    ou.full_name,
+                    g.sent_at
+                FROM gallery_logs g
+                JOIN submissions s ON s.id = g.submission_id
+                LEFT JOIN users ru ON ru.user_id = g.recipient_user_id
+                LEFT JOIN users ou ON ou.user_id = s.user_id
+                WHERE s.media_type = 'photo'
+                  AND g.sent_at >= %s
+                ORDER BY g.id DESC
+                LIMIT %s;
+                """,
+                (since_dt, limit),
+            )
+            return cur.fetchall()
+
+
 def record_gallery_sent(recipient_user_id: int, submission_id: int) -> None:
     with get_db_connection() as conn:
         with conn.cursor() as cur:
@@ -1153,6 +1217,38 @@ def build_kisi_gecmis_keyboard(target_user_id: int, limit: int) -> InlineKeyboar
     )
 
 
+def build_gecmis_period_keyboard(limit: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="Son 10 Dk", callback_data=f"gh_p:10m:{limit}"),
+                InlineKeyboardButton(text="Son 1 Saat", callback_data=f"gh_p:1h:{limit}"),
+            ],
+            [
+                InlineKeyboardButton(text="Son 2 Saat", callback_data=f"gh_p:2h:{limit}"),
+                InlineKeyboardButton(text="Son 1 Gun", callback_data=f"gh_p:1d:{limit}"),
+            ],
+        ]
+    )
+
+
+def build_gecmis_direction_keyboard(period_key: str, limit: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="Havuza Eklenen",
+                    callback_data=f"gh_d:{period_key}:up:{limit}",
+                ),
+                InlineKeyboardButton(
+                    text="Havuzdan Cikan",
+                    callback_data=f"gh_d:{period_key}:out:{limit}",
+                ),
+            ]
+        ]
+    )
+
+
 def build_share_keyboard() -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     if GROUP_INVITE_LINK.startswith(("http://", "https://", "tg://")):
@@ -1211,6 +1307,7 @@ async def cmd_help(message: Message) -> None:
         text += (
             "\n\nAdmin Komutlari:\n"
             "/istatistik - Bot, kullanici ve gonderi istatistiklerini gosterir\n"
+            "/gecmis [adet] - Zaman dilimi ve havuza eklenen/cikan secenegiyle gecmis resimleri gosterir\n"
             "/galerigecmis [adet|kullanici_id] - Botun kime hangi resmi attigini kullanici adlariyla gosterir\n"
             "/kisigecmis <kullanici_adi|id> [adet] - Hangi gecmisi gormek istedigini secenekle sorar\n"
             "/kimatti <gonderi_id> - Gonderiyi ekleyen kisinin telegram adini ve kullanici adini gosterir\n"
@@ -1251,6 +1348,143 @@ async def cmd_stats(message: Message) -> None:
         f"- Galeri hedefi: {stats['approved_photos']}/{goal}\n"
         f"- Hedef kanal: {channel_id or 'Ayarlanmamis'}"
     )
+
+
+@router.message(Command("gecmis"))
+async def cmd_history(message: Message) -> None:
+    if not message.from_user or message.from_user.id != ADMIN_ID:
+        return
+
+    parts = (message.text or "").strip().split()
+    limit = 20
+    if len(parts) >= 2 and parts[1].isdigit():
+        limit = max(1, min(50, int(parts[1])))
+
+    await message.answer(
+        "Hangi zaman araligindaki gecmisi gormek istiyorsun?",
+        reply_markup=build_gecmis_period_keyboard(limit),
+    )
+
+
+@router.callback_query(F.data.startswith("gh_p:"))
+async def cb_gecmis_period(callback: CallbackQuery) -> None:
+    if not callback.from_user or callback.from_user.id != ADMIN_ID:
+        await callback.answer("Bu islem sadece admin icindir.", show_alert=True)
+        return
+
+    parts = (callback.data or "").split(":")
+    if len(parts) != 3 or parts[1] not in HISTORY_PERIODS or not parts[2].isdigit():
+        await callback.answer("Gecersiz secim.", show_alert=True)
+        return
+
+    period_key = parts[1]
+    limit = max(1, min(50, int(parts[2])))
+    period_label = HISTORY_PERIODS[period_key][0]
+
+    await callback.answer()
+    if callback.message:
+        await callback.message.edit_text(
+            f"Zaman araligi: {period_label}\n"
+            "Hangi gecmisi gormek istiyorsun? Havuza eklenen mi, havuzdan cikan mi?",
+            reply_markup=build_gecmis_direction_keyboard(period_key, limit),
+        )
+    else:
+        await callback.message.answer(
+            f"Zaman araligi: {period_label}\n"
+            "Hangi gecmisi gormek istiyorsun? Havuza eklenen mi, havuzdan cikan mi?",
+            reply_markup=build_gecmis_direction_keyboard(period_key, limit),
+        )
+
+
+@router.callback_query(F.data.startswith("gh_d:"))
+async def cb_gecmis_direction(callback: CallbackQuery, bot: Bot) -> None:
+    if not callback.from_user or callback.from_user.id != ADMIN_ID:
+        await callback.answer("Bu islem sadece admin icindir.", show_alert=True)
+        return
+
+    parts = (callback.data or "").split(":")
+    if (
+        len(parts) != 4
+        or parts[1] not in HISTORY_PERIODS
+        or parts[2] not in ("up", "out")
+        or not parts[3].isdigit()
+    ):
+        await callback.answer("Gecersiz secim.", show_alert=True)
+        return
+
+    period_key = parts[1]
+    direction = parts[2]
+    limit = max(1, min(50, int(parts[3])))
+    period_label, delta = HISTORY_PERIODS[period_key]
+    since_dt = datetime.now(timezone.utc) - delta
+
+    chat_id = callback.message.chat.id if callback.message else ADMIN_ID
+    await callback.answer("Yukleniyor...")
+
+    if direction == "up":
+        rows = get_all_uploaded_photos_since(since_dt=since_dt, limit=limit)
+        if not rows:
+            await bot.send_message(
+                chat_id=chat_id,
+                text=f"{period_label} icinde havuza eklenen fotograf bulunmuyor.",
+            )
+            return
+
+        await bot.send_message(
+            chat_id=chat_id,
+            text=f"{period_label} - HAVUZA EKLENEN RESIMLER ({len(rows)} adet):",
+        )
+        for sub_id, file_id, caption, status, o_uid, o_user, o_name, created_at in rows:
+            owner_label = fmt_user_with_username(int(o_uid), o_user, o_name) if o_uid is not None else "-"
+            tarih = created_at.strftime("%d.%m.%Y %H:%M") if hasattr(created_at, "strftime") else str(created_at)
+            photo_caption = (
+                f"[{period_label} | Havuza Eklenen] Gonderi #{sub_id} ({status})\n"
+                f"Ekleyen: {owner_label}\n"
+                f"Tarih: {tarih}"
+                + (f"\nNot: {caption}" if caption else "")
+            )
+            try:
+                await bot.send_photo(
+                    chat_id=chat_id,
+                    photo=file_id,
+                    caption=photo_caption[:1024],
+                )
+                await asyncio.sleep(0.25)
+            except Exception as exc:
+                logger.warning("Gecmis (havuza eklenen) fotografi (#%s) gonderilemedi: %s", sub_id, exc)
+    else:
+        rows = get_all_sent_photos_since(since_dt=since_dt, limit=limit)
+        if not rows:
+            await bot.send_message(
+                chat_id=chat_id,
+                text=f"{period_label} icinde havuzdan cikan fotograf bulunmuyor.",
+            )
+            return
+
+        await bot.send_message(
+            chat_id=chat_id,
+            text=f"{period_label} - HAVUZDAN CIKAN RESIMLER ({len(rows)} adet):",
+        )
+        for _, sub_id, file_id, caption, r_uid, r_user, r_name, o_uid, o_user, o_name, sent_at in rows:
+            alici_label = fmt_user_with_username(int(r_uid), r_user, r_name) if r_uid is not None else "-"
+            owner_label = fmt_user_with_username(int(o_uid), o_user, o_name) if o_uid is not None else "-"
+            tarih = sent_at.strftime("%d.%m.%Y %H:%M") if hasattr(sent_at, "strftime") else str(sent_at)
+            photo_caption = (
+                f"[{period_label} | Havuzdan Cikan] Galeri #{sub_id}\n"
+                f"Alan Kisi: {alici_label}\n"
+                f"Ekleyen: {owner_label}\n"
+                f"Tarih: {tarih}"
+                + (f"\nNot: {caption}" if caption else "")
+            )
+            try:
+                await bot.send_photo(
+                    chat_id=chat_id,
+                    photo=file_id,
+                    caption=photo_caption[:1024],
+                )
+                await asyncio.sleep(0.25)
+            except Exception as exc:
+                logger.warning("Gecmis (havuzdan cikan) fotografi (#%s) gonderilemedi: %s", sub_id, exc)
 
 
 @router.message(Command("galerigecmis"))
