@@ -46,12 +46,18 @@ def fmt_pts(value: float) -> str:
     return f"{val:g}"
 
 
-def fmt_user_label(user_id: int, username: str | None, full_name: str | None) -> str:
+def fmt_telegram_name(user_id: int, username: str | None, full_name: str | None) -> str:
     if username:
         return f"@{username}"
     if full_name:
-        return f"{full_name} [{user_id}]"
+        return full_name
     return f"ID:{user_id}"
+
+
+def fmt_user_with_username(user_id: int, username: str | None, full_name: str | None) -> str:
+    uname = f"@{username.lstrip('@')}" if username else "kullanici adi yok"
+    base_name = full_name or f"ID:{user_id}"
+    return f"{base_name} ({uname}, ID:{user_id})"
 
 
 def get_reward_for_media(media_type: str | None) -> float:
@@ -152,6 +158,18 @@ def init_db() -> None:
             )
             cur.execute(
                 """
+                CREATE TABLE IF NOT EXISTS delete_requests (
+                    id SERIAL PRIMARY KEY,
+                    submission_id INTEGER NOT NULL REFERENCES submissions(id) ON DELETE CASCADE,
+                    requester_user_id BIGINT NOT NULL REFERENCES users(user_id),
+                    reason TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                );
+                """
+            )
+            cur.execute(
+                """
                 CREATE TABLE IF NOT EXISTS bot_settings (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
@@ -239,6 +257,38 @@ def upsert_user(user_id: int, username: str | None, full_name: str | None) -> No
                 """,
                 (user_id, username, full_name),
             )
+
+
+def resolve_user_by_query(query: str) -> tuple[int, str | None, str | None] | None:
+    cleaned = query.strip()
+    if not cleaned:
+        return None
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            if cleaned.isdigit():
+                cur.execute(
+                    "SELECT user_id, username, full_name FROM users WHERE user_id = %s;",
+                    (int(cleaned),),
+                )
+                row = cur.fetchone()
+                if row:
+                    return int(row[0]), row[1], row[2]
+                return int(cleaned), None, None
+
+            uname = cleaned.lstrip("@").lower()
+            cur.execute(
+                """
+                SELECT user_id, username, full_name
+                FROM users
+                WHERE LOWER(username) = %s
+                LIMIT 1;
+                """,
+                (uname,),
+            )
+            row = cur.fetchone()
+            if row:
+                return int(row[0]), row[1], row[2]
+            return None
 
 
 def is_user_banned(user_id: int) -> bool:
@@ -330,6 +380,9 @@ def get_bot_stats() -> dict:
             cur.execute("SELECT COUNT(*) FROM gallery_logs;")
             g_row = cur.fetchone() or (0,)
 
+            cur.execute("SELECT COUNT(*) FROM delete_requests WHERE status = 'pending';")
+            d_row = cur.fetchone() or (0,)
+
     return {
         "total_users": int(u_row[0]),
         "banned_users": int(u_row[1]),
@@ -341,6 +394,7 @@ def get_bot_stats() -> dict:
         "approved_photos": int(s_row[4]),
         "approved_videos": int(s_row[5]),
         "gallery_sent_count": int(g_row[0]),
+        "pending_deletes": int(d_row[0]),
     }
 
 
@@ -518,7 +572,87 @@ def get_submission_for_user(submission_id: int, user_id: int) -> tuple[int, str,
             return int(row[0]), row[1], row[2], row[3]
 
 
-def get_submission_owner_and_views(submission_id: int) -> tuple | None:
+def create_delete_request(submission_id: int, requester_user_id: int, reason: str) -> int:
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO delete_requests (submission_id, requester_user_id, reason, status)
+                VALUES (%s, %s, %s, 'pending')
+                RETURNING id;
+                """,
+                (submission_id, requester_user_id, reason),
+            )
+            row = cur.fetchone()
+            return int(row[0])
+
+
+def get_pending_delete_photos(limit: int = 25) -> list[tuple]:
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    dr.id,
+                    dr.submission_id,
+                    dr.requester_user_id,
+                    ru.username,
+                    ru.full_name,
+                    dr.reason,
+                    s.file_id,
+                    s.caption,
+                    s.status
+                FROM delete_requests dr
+                JOIN submissions s ON s.id = dr.submission_id
+                LEFT JOIN users ru ON ru.user_id = dr.requester_user_id
+                WHERE dr.status = 'pending'
+                  AND s.media_type = 'photo'
+                ORDER BY dr.id ASC
+                LIMIT %s;
+                """,
+                (limit,),
+            )
+            return cur.fetchall()
+
+
+def resolve_delete_request(request_id: int, approve_delete: bool) -> tuple[bool, str, int | None, int | None]:
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT submission_id, requester_user_id, status
+                FROM delete_requests
+                WHERE id = %s;
+                """,
+                (request_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return False, "Talep bulunamadi.", None, None
+
+            sub_id, requester_id, status = int(row[0]), int(row[1]), row[2]
+            if status != "pending":
+                return False, "Bu silme talebi zaten islenmis.", sub_id, requester_id
+
+            if approve_delete:
+                cur.execute(
+                    "UPDATE delete_requests SET status = 'approved' WHERE id = %s;",
+                    (request_id,),
+                )
+                cur.execute(
+                    "UPDATE submissions SET status = 'deleted' WHERE id = %s;",
+                    (sub_id,),
+                )
+                return True, f"Silme talebi #{request_id} onaylandi, gonderi #{sub_id} silinmis olarak isaretlendi.", sub_id, requester_id
+
+            cur.execute(
+                "UPDATE delete_requests SET status = 'rejected' WHERE id = %s;",
+                (request_id,),
+            )
+            return True, f"Silme talebi #{request_id} reddedildi.", sub_id, requester_id
+
+
+def get_submission_owner_info(submission_id: int) -> tuple | None:
     with get_db_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -539,27 +673,7 @@ def get_submission_owner_and_views(submission_id: int) -> tuple | None:
                 """,
                 (submission_id,),
             )
-            sub_row = cur.fetchone()
-            if not sub_row:
-                return None
-
-            cur.execute(
-                """
-                SELECT
-                    g.recipient_user_id,
-                    u.username,
-                    u.full_name,
-                    g.sent_at
-                FROM gallery_logs g
-                LEFT JOIN users u ON u.user_id = g.recipient_user_id
-                WHERE g.submission_id = %s
-                ORDER BY g.id DESC
-                LIMIT 15;
-                """,
-                (submission_id,),
-            )
-            view_rows = cur.fetchall()
-            return sub_row, view_rows
+            return cur.fetchone()
 
 
 def get_gallery_history_logs(
@@ -613,6 +727,55 @@ def get_gallery_history_logs(
                     """,
                     (limit,),
                 )
+            return cur.fetchall()
+
+
+def get_photos_sent_to_user(recipient_user_id: int, limit: int = 15) -> list[tuple]:
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    g.id,
+                    g.submission_id,
+                    s.file_id,
+                    s.caption,
+                    s.user_id,
+                    ou.username,
+                    ou.full_name,
+                    g.sent_at
+                FROM gallery_logs g
+                JOIN submissions s ON s.id = g.submission_id
+                LEFT JOIN users ou ON ou.user_id = s.user_id
+                WHERE g.recipient_user_id = %s
+                  AND s.media_type = 'photo'
+                ORDER BY g.id DESC
+                LIMIT %s;
+                """,
+                (recipient_user_id, limit),
+            )
+            return cur.fetchall()
+
+
+def get_photos_uploaded_by_user(owner_user_id: int, limit: int = 15) -> list[tuple]:
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    s.id,
+                    s.file_id,
+                    s.caption,
+                    s.status,
+                    s.created_at
+                FROM submissions s
+                WHERE s.user_id = %s
+                  AND s.media_type = 'photo'
+                ORDER BY s.id DESC
+                LIMIT %s;
+                """,
+                (owner_user_id, limit),
+            )
             return cur.fetchall()
 
 
@@ -678,7 +841,7 @@ def get_approved_photo_count() -> int:
             return int(row[0]) if row else 0
 
 
-def get_random_approved_photo(recipient_user_id: int) -> tuple[int, str, str | None, int, str | None, str | None] | None:
+def get_random_approved_photo(recipient_user_id: int) -> tuple[int, str, str | None] | None:
     with get_db_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -686,12 +849,8 @@ def get_random_approved_photo(recipient_user_id: int) -> tuple[int, str, str | N
                 SELECT
                     s.id,
                     s.file_id,
-                    s.caption,
-                    s.user_id,
-                    u.username,
-                    u.full_name
+                    s.caption
                 FROM submissions s
-                LEFT JOIN users u ON u.user_id = s.user_id
                 WHERE s.media_type = 'photo'
                   AND s.status = 'approved'
                   AND NOT EXISTS (
@@ -708,7 +867,6 @@ def get_random_approved_photo(recipient_user_id: int) -> tuple[int, str, str | N
             row = cur.fetchone()
 
             if not row:
-                # Kullanici havuzdaki tum onayli fotograflari gorduyse bu kullaniciya ait gecmisi sifirla
                 cur.execute(
                     "DELETE FROM gallery_logs WHERE recipient_user_id = %s;",
                     (recipient_user_id,),
@@ -718,12 +876,8 @@ def get_random_approved_photo(recipient_user_id: int) -> tuple[int, str, str | N
                     SELECT
                         s.id,
                         s.file_id,
-                        s.caption,
-                        s.user_id,
-                        u.username,
-                        u.full_name
+                        s.caption
                     FROM submissions s
-                    LEFT JOIN users u ON u.user_id = s.user_id
                     WHERE s.media_type = 'photo'
                       AND s.status = 'approved'
                     ORDER BY RANDOM()
@@ -735,14 +889,7 @@ def get_random_approved_photo(recipient_user_id: int) -> tuple[int, str, str | N
             if not row:
                 return None
 
-            return (
-                int(row[0]),
-                row[1],
-                row[2],
-                int(row[3]),
-                row[4],
-                row[5],
-            )
+            return int(row[0]), row[1], row[2]
 
 
 def create_submission(user_id: int, media_type: str, file_id: str, caption: str | None) -> int:
@@ -791,6 +938,24 @@ def get_photos_for_admin(limit: int = 10, only_pending: bool = False) -> list[tu
             if not only_pending:
                 rows.reverse()
             return rows
+
+
+def get_pending_media_for_admin(limit: int = 25) -> list[tuple]:
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT s.id, s.user_id, u.username, u.full_name, s.media_type, s.file_id, s.caption
+                FROM submissions s
+                LEFT JOIN users u ON u.user_id = s.user_id
+                WHERE s.status = 'pending'
+                  AND s.media_type IN ('photo', 'video')
+                ORDER BY s.id ASC
+                LIMIT %s;
+                """,
+                (limit,),
+            )
+            return cur.fetchall()
 
 
 def approve_submission_and_get_media(
@@ -933,6 +1098,17 @@ def build_moderation_keyboard(submission_id: int, media_type: str = "photo") -> 
     )
 
 
+def build_delete_request_keyboard(request_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="Silmeyi Onayla", callback_data=f"delapprove:{request_id}"),
+                InlineKeyboardButton(text="Reddet", callback_data=f"delreject:{request_id}"),
+            ]
+        ]
+    )
+
+
 def build_share_keyboard() -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     if GROUP_INVITE_LINK.startswith(("http://", "https://", "tg://")):
@@ -969,6 +1145,7 @@ async def cmd_start(message: Message) -> None:
 
 @router.message(Command("yardim"))
 async def cmd_help(message: Message) -> None:
+    is_admin = bool(message.from_user and message.from_user.id == ADMIN_ID)
     text = (
         "Kullanici Komutlari:\n"
         "/start - Botu baslatir, kullaniciyi kaydeder ve kisa bilgilendirme verir\n"
@@ -983,14 +1160,16 @@ async def cmd_help(message: Message) -> None:
         "/gunluk - Gunluk odul/puan hakkini kontrol eder veya kazandirir\n"
         "/kurallar - Galeri ve puan sistemi kurallarini gosterir\n"
         "/paylas - Grup davet baglantisini sunar ve paylasim puani kazandirir\n"
-        "/resimsil <gonderi_id> - Belirtilen gonderi icin admine silme talebi gonderir"
+        "/resimsil <gonderi_id> <aciklama> - Aciklama girerek admine silme talebi gonderir"
     )
-    if message.from_user and message.from_user.id == ADMIN_ID:
+    if is_admin:
         text += (
             "\n\nAdmin Komutlari:\n"
             "/istatistik - Bot, kullanici ve gonderi istatistiklerini gosterir\n"
-            "/galerigecmis [adet|kullanici_id] - Botun kime hangi resmi attigini gosterir\n"
-            "/kimatti <gonderi_id> - Gonderinin sahibini ve kimlere atildigini gosterir\n"
+            "/galerigecmis [adet|kullanici_id] - Botun kime hangi resmi attigini kullanici adlariyla gosterir\n"
+            "/kisigecmis <kullanici_adi|id> [adet] - Havuzdan aldigi ve havuza ekledigi resimleri 2 bolum halinde gosterir\n"
+            "/kimatti <gonderi_id> - Gonderiyi ekleyen kisinin telegram adini ve kullanici adini gosterir\n"
+            "/silincekresimler - Silinmek istenen fotograflari onay/red butonlariyla listeler\n"
             "/onayla <gonderi_id> - Gonderiyi onaylar, kullaniciya puan ekler ve varsa hedef kanala paylasir\n"
             "/topluonayla [adet|id1 id2 ...] - Birden fazla gonderiyi tek seferde onaylar (varsayilan 10)\n"
             "/reddet <gonderi_id> - Gonderiyi reddeder ve kullaniciya bildirim gonderir\n"
@@ -998,7 +1177,7 @@ async def cmd_help(message: Message) -> None:
             "/puansil <kullanici_id> <puan> - Secilen kullanicidan manuel puan duser\n"
             "/bekleyenler - Onay bekleyen gonderileri listeler\n"
             "/fotolar [adet] - Kayitli fotograflari admine dogrudan resim olarak gonderir\n"
-            "/bekleyenfotolar - Onay bekleyen fotograflari admine onay/red butonlariyla resim olarak gonderir\n"
+            "/bekleyenfotolar - Onay bekleyen fotograf ve videolari admine onay/red butonlariyla gonderir\n"
             "/kanalayar <kanal_id|kapat> - Onaylanan gonderilerin otomatik dusecegi kanali ayarlar veya kapatir\n"
             "/sifirla - Puanlari sifirlamak icin kullanilir\n"
             "/duyuru <metin> - Bot kullanicilarina toplu duyuru gonderir\n"
@@ -1022,6 +1201,7 @@ async def cmd_stats(message: Message) -> None:
         f"- Toplam gonderi: {stats['total_subs']}\n"
         f"- Onaylanan: {stats['approved_subs']} (Foto: {stats['approved_photos']}, Video: {stats['approved_videos']})\n"
         f"- Bekleyen: {stats['pending_subs']} | Reddedilen: {stats['rejected_subs']}\n"
+        f"- Bekleyen silme talebi: {stats['pending_deletes']}\n"
         f"- Galeri gonderim kaydi: {stats['gallery_sent_count']}\n"
         f"- Galeri hedefi: {stats['approved_photos']}/{goal}\n"
         f"- Hedef kanal: {channel_id or 'Ayarlanmamis'}"
@@ -1037,14 +1217,17 @@ async def cmd_gallery_history(message: Message) -> None:
     recipient_filter: int | None = None
     limit = 20
 
-    if len(parts) >= 2 and parts[1].isdigit():
-        val = int(parts[1])
-        if val >= 100000:
-            recipient_filter = val
+    if len(parts) >= 2:
+        resolved = resolve_user_by_query(parts[1])
+        if parts[1].isdigit() and int(parts[1]) < 100000:
+            limit = max(1, min(50, int(parts[1])))
+        elif resolved is not None:
+            recipient_filter = resolved[0]
             if len(parts) >= 3 and parts[2].isdigit():
                 limit = max(1, min(50, int(parts[2])))
         else:
-            limit = max(1, min(50, val))
+            await message.answer("Kullanici bulunamadi. Ornek: /galerigecmis @kullaniciadi veya /galerigecmis 20")
+            return
 
     rows = get_gallery_history_logs(limit=limit, recipient_user_id=recipient_filter)
     if not rows:
@@ -1058,12 +1241,93 @@ async def cmd_gallery_history(message: Message) -> None:
     )
     lines = [header]
     for _, r_uid, r_user, r_name, sub_id, o_uid, o_user, o_name, sent_at in rows:
-        alici = fmt_user_label(int(r_uid), r_user, r_name)
-        gonderen = fmt_user_label(int(o_uid), o_user, o_name) if o_uid is not None else "-"
+        alici = fmt_user_with_username(int(r_uid), r_user, r_name)
+        gonderen = fmt_user_with_username(int(o_uid), o_user, o_name) if o_uid is not None else "-"
         zaman = sent_at.strftime("%d.%m %H:%M") if hasattr(sent_at, "strftime") else str(sent_at)
-        lines.append(f"- [{zaman}] {alici} <- Galeri #{sub_id} (Ekleyen: {gonderen})")
+        lines.append(f"- [{zaman}] {alici} <- Galeri #{sub_id} (Atan: {gonderen})")
 
     await message.answer("\n".join(lines))
+
+
+@router.message(Command("kisigecmis"))
+async def cmd_user_gallery_history(message: Message, bot: Bot) -> None:
+    if not message.from_user or message.from_user.id != ADMIN_ID:
+        return
+
+    parts = (message.text or "").strip().split()
+    if len(parts) < 2:
+        await message.answer("Kullanim: /kisigecmis <kullanici_adi|id> [adet]")
+        return
+
+    target = resolve_user_by_query(parts[1])
+    if target is None:
+        await message.answer("Bu kullanici adi veya ID ile kayit bulunamadi.")
+        return
+
+    target_uid, target_uname, target_fname = target
+    limit = 15
+    if len(parts) >= 3 and parts[2].isdigit():
+        limit = max(1, min(30, int(parts[2])))
+
+    target_label = fmt_user_with_username(target_uid, target_uname, target_fname)
+    received_rows = get_photos_sent_to_user(recipient_user_id=target_uid, limit=limit)
+    uploaded_rows = get_photos_uploaded_by_user(owner_user_id=target_uid, limit=limit)
+
+    # 1. EKRAN: Havuzdan Aldiklari Resimler
+    await message.answer(
+        f"EKRAN 1/2 - HAVUZDAN ALDIGI RESIMLER\n"
+        f"Kisi: {target_label}\n"
+        f"Bulunan: {len(received_rows)} fotograf"
+    )
+    if not received_rows:
+        await message.answer("Bu kisinin havuzdan aldigi kayitli fotograf bulunmuyor.")
+    else:
+        for _, sub_id, file_id, caption, o_uid, o_user, o_name, sent_at in received_rows:
+            owner_label = fmt_user_with_username(int(o_uid), o_user, o_name) if o_uid is not None else "-"
+            tarih = sent_at.strftime("%d.%m.%Y %H:%M") if hasattr(sent_at, "strftime") else str(sent_at)
+            photo_caption = (
+                f"[Ekran 1: Havuzdan Aldigi] Galeri #{sub_id}\n"
+                f"Alan Kisi: {target_label}\n"
+                f"Ekleyen: {owner_label}\n"
+                f"Tarih: {tarih}"
+                + (f"\nNot: {caption}" if caption else "")
+            )
+            try:
+                await bot.send_photo(
+                    chat_id=ADMIN_ID,
+                    photo=file_id,
+                    caption=photo_caption[:1024],
+                )
+                await asyncio.sleep(0.25)
+            except Exception as exc:
+                logger.warning("Kisi gecmisi (aldigi) fotografi (#%s) gonderilemedi: %s", sub_id, exc)
+
+    # 2. EKRAN: Havuza Ekledikleri Resimler
+    await message.answer(
+        f"EKRAN 2/2 - HAVUZA EKLEDIGI RESIMLER\n"
+        f"Kisi: {target_label}\n"
+        f"Bulunan: {len(uploaded_rows)} fotograf"
+    )
+    if not uploaded_rows:
+        await message.answer("Bu kisinin havuza ekledigi kayitli fotograf bulunmuyor.")
+    else:
+        for sub_id, file_id, caption, status, created_at in uploaded_rows:
+            tarih = created_at.strftime("%d.%m.%Y %H:%M") if hasattr(created_at, "strftime") else str(created_at)
+            photo_caption = (
+                f"[Ekran 2: Havuza Ekledigi] Gonderi #{sub_id} ({status})\n"
+                f"Ekleyen: {target_label}\n"
+                f"Tarih: {tarih}"
+                + (f"\nNot: {caption}" if caption else "")
+            )
+            try:
+                await bot.send_photo(
+                    chat_id=ADMIN_ID,
+                    photo=file_id,
+                    caption=photo_caption[:1024],
+                )
+                await asyncio.sleep(0.25)
+            except Exception as exc:
+                logger.warning("Kisi gecmisi (ekledigi) fotografi (#%s) gonderilemedi: %s", sub_id, exc)
 
 
 @router.message(Command("kimatti"))
@@ -1077,39 +1341,61 @@ async def cmd_who_submitted(message: Message, bot: Bot) -> None:
         return
 
     sub_id = int(parts[1])
-    data = get_submission_owner_and_views(sub_id)
-    if not data:
+    sub_row = get_submission_owner_info(sub_id)
+    if not sub_row:
         await message.answer(f"#{sub_id} numarali gonderi bulunamadi.")
         return
 
-    sub_row, view_rows = data
     _, owner_id, owner_user, owner_name, media_type, status, caption, file_id, created_at = sub_row
-    owner_label = fmt_user_label(int(owner_id), owner_user, owner_name)
+    tg_name = fmt_telegram_name(int(owner_id), owner_user, owner_name)
+    uname_str = f"@{owner_user.lstrip('@')}" if owner_user else "yok"
     tarih = created_at.strftime("%d.%m.%Y %H:%M") if hasattr(created_at, "strftime") else str(created_at)
 
-    lines = [
-        f"Gonderi #{sub_id} Bilgisi:",
-        f"- Ekleyen: {owner_label} (ID: {owner_id})",
-        f"- Tur: {media_type} | Durum: {status}",
-        f"- Tarih: {tarih}",
-        f"- Aciklama: {caption or '-'}",
-    ]
-    if view_rows:
-        lines.append(f"- Son gonderildigi kisiler ({len(view_rows)}):")
-        for v_uid, v_user, v_name, sent_at in view_rows:
-            v_label = fmt_user_label(int(v_uid), v_user, v_name)
-            v_time = sent_at.strftime("%d.%m %H:%M") if hasattr(sent_at, "strftime") else str(sent_at)
-            lines.append(f"  * {v_label} [{v_time}]")
-    else:
-        lines.append("- Bu gonderi henuz kimseye /galeri ile atilmamis.")
-
-    info_text = "\n".join(lines)
+    info_text = (
+        f"Gonderi #{sub_id} Bilgisi:\n"
+        f"- Atan Kisi: {tg_name}\n"
+        f"- Kullanici Adi: {uname_str}\n"
+        f"- Tur: {media_type} | Durum: {status}\n"
+        f"- Tarih: {tarih}\n"
+        f"- Aciklama: {caption or '-'}"
+    )
     if media_type == "photo" and file_id:
         await bot.send_photo(chat_id=ADMIN_ID, photo=file_id, caption=info_text[:1024])
     elif media_type == "video" and file_id:
         await bot.send_video(chat_id=ADMIN_ID, video=file_id, caption=info_text[:1024])
     else:
         await message.answer(info_text)
+
+
+@router.message(Command("silincekresimler", "silinecekresimler"))
+async def cmd_delete_requests_photos(message: Message, bot: Bot) -> None:
+    if not message.from_user or message.from_user.id != ADMIN_ID:
+        return
+
+    rows = get_pending_delete_photos(limit=25)
+    if not rows:
+        await message.answer("Silinmek istenen bekleyen fotograf bulunmuyor.")
+        return
+
+    await message.answer(f"{len(rows)} adet silinmek istenen fotograf gonderiliyor...")
+    for req_id, sub_id, req_uid, req_user, req_name, reason, file_id, caption, sub_status in rows:
+        requester_label = fmt_telegram_name(int(req_uid), req_user, req_name)
+        info_caption = (
+            f"Silme Talebi #{req_id} | Gonderi #{sub_id} ({sub_status})\n"
+            f"Talep Eden: {requester_label}\n"
+            f"Aciklama: {reason}\n"
+            f"Gonderi Notu: {caption or '-'}"
+        )
+        try:
+            await bot.send_photo(
+                chat_id=ADMIN_ID,
+                photo=file_id,
+                caption=info_caption[:1024],
+                reply_markup=build_delete_request_keyboard(int(req_id)),
+            )
+            await asyncio.sleep(0.25)
+        except Exception as exc:
+            logger.warning("Silme talebi #%s fotografi gonderilemedi: %s", req_id, exc)
 
 
 @router.message(Command("kurallar"))
@@ -1158,9 +1444,8 @@ async def cmd_gallery(message: Message, bot: Bot) -> None:
         await message.answer("Galeride henuz onaylanmis fotograf bulunmuyor.")
         return
 
-    sub_id, file_id, caption, owner_id, owner_user, owner_name = item
-    owner_label = fmt_user_label(owner_id, owner_user, owner_name)
-    text = f"Galeri #{sub_id} | Ekleyen: {owner_label}" + (f"\n{caption}" if caption else "")
+    sub_id, file_id, caption = item
+    text = f"Galeri #{sub_id}" + (f"\n{caption}" if caption else "")
 
     await bot.send_photo(
         chat_id=message.chat.id,
@@ -1276,39 +1561,54 @@ async def cmd_request_delete_photo(message: Message, bot: Bot) -> None:
         message.from_user.full_name,
     )
 
-    parts = (message.text or "").strip().split()
+    raw_text = (message.text or "").strip()
+    parts = raw_text.split(maxsplit=2)
     if len(parts) < 2 or not parts[1].isdigit():
-        await message.answer("Kullanim: /resimsil <gonderi_id>")
+        await message.answer("Kullanim: /resimsil <gonderi_id> <aciklama>")
+        return
+
+    reason = parts[2].strip() if len(parts) >= 3 else ""
+    if not reason:
+        await message.answer("Silme talebi icin aciklama yazmak zorunludur.\nKullanim: /resimsil <gonderi_id> <aciklama>")
         return
 
     sub_id = int(parts[1])
-    reason = " ".join(parts[2:]).strip() if len(parts) > 2 else "-"
     sub = get_submission_for_user(sub_id, message.from_user.id)
     if not sub:
         await message.answer("Bu ID ile sana ait bir gonderi bulunamadi.")
         return
 
     _, media_type, file_id, status = sub
-    sender = (
-        f"@{message.from_user.username}"
-        if message.from_user.username
-        else f"{message.from_user.full_name} ({message.from_user.id})"
+    req_id = create_delete_request(
+        submission_id=sub_id,
+        requester_user_id=message.from_user.id,
+        reason=reason,
+    )
+    sender = fmt_telegram_name(
+        message.from_user.id,
+        message.from_user.username,
+        message.from_user.full_name,
     )
     admin_msg = (
-        f"Silme Istegi - Gonderi #{sub_id}\n"
-        f"Kullanici: {sender} [ID: {message.from_user.id}]\n"
+        f"Silme Istegi #{req_id} - Gonderi #{sub_id}\n"
+        f"Kullanici: {sender}\n"
         f"Tur: {media_type} | Durum: {status}\n"
-        f"Not: {reason}"
+        f"Aciklama: {reason}"
     )
 
     try:
         if media_type == "photo" and file_id:
-            await bot.send_photo(chat_id=ADMIN_ID, photo=file_id, caption=admin_msg)
+            await bot.send_photo(
+                chat_id=ADMIN_ID,
+                photo=file_id,
+                caption=admin_msg[:1024],
+                reply_markup=build_delete_request_keyboard(req_id),
+            )
         elif media_type == "video" and file_id:
-            await bot.send_video(chat_id=ADMIN_ID, video=file_id, caption=admin_msg)
+            await bot.send_video(chat_id=ADMIN_ID, video=file_id, caption=admin_msg[:1024])
         else:
             await bot.send_message(chat_id=ADMIN_ID, text=admin_msg)
-        await message.answer(f"Gonderi #{sub_id} icin silme istegin admine iletildi.")
+        await message.answer(f"Gonderi #{sub_id} icin silme istegin (Talep #{req_id}) admine iletildi.")
     except Exception as exc:
         logger.warning("Silme istegi admine iletilemedi (#%s): %s", sub_id, exc)
         await message.answer("Silme istegi gonderilirken bir sorun olustu.")
@@ -1354,7 +1654,7 @@ async def cmd_top(message: Message) -> None:
 
     lines = ["En Yuksek Puanlar:"]
     for idx, (uid, username, full_name, pts) in enumerate(top_rows, start=1):
-        name = f"@{username}" if username else (full_name or str(uid))
+        name = fmt_telegram_name(uid, username, full_name)
         lines.append(f"{idx}. {name} - {fmt_pts(pts)} puan")
     await message.answer("\n".join(lines))
 
@@ -1369,7 +1669,7 @@ async def cmd_pending_list(message: Message) -> None:
         return
     lines = ["Bekleyen Gonderiler:"]
     for sub_id, uid, username, full_name, media_type, caption in rows:
-        sender = f"@{username}" if username else (full_name or str(uid))
+        sender = fmt_telegram_name(uid, username, full_name)
         pts_str = fmt_pts(get_reward_for_media(media_type))
         lines.append(f"- #{sub_id} [{media_type}, +{pts_str}] {sender}: {caption or '-'}")
     await message.answer("\n".join(lines))
@@ -1419,17 +1719,17 @@ async def cmd_photos(message: Message, bot: Bot) -> None:
 
     await message.answer(f"{len(rows)} adet fotograf gonderiliyor...")
     for sub_id, uid, username, full_name, file_id, caption, status in rows:
-        sender = f"@{username}" if username else (full_name or str(uid))
+        sender = fmt_telegram_name(int(uid), username, full_name)
         info_caption = (
             f"Fotograf #{sub_id} | Durum: {status}\n"
-            f"Gonderen: {sender} [{uid}]\n"
+            f"Gonderen: {sender}\n"
             f"Aciklama: {caption or '-'}"
         )
         try:
             await bot.send_photo(
                 chat_id=ADMIN_ID,
                 photo=file_id,
-                caption=info_caption,
+                caption=info_caption[:1024],
                 reply_markup=build_moderation_keyboard(sub_id, "photo") if status == "pending" else None,
             )
             await asyncio.sleep(0.25)
@@ -1442,29 +1742,38 @@ async def cmd_pending_photos(message: Message, bot: Bot) -> None:
     if not message.from_user or message.from_user.id != ADMIN_ID:
         return
 
-    rows = get_photos_for_admin(limit=25, only_pending=True)
+    rows = get_pending_media_for_admin(limit=25)
     if not rows:
-        await message.answer("Onay bekleyen fotograf bulunmuyor.")
+        await message.answer("Onay bekleyen fotograf veya video bulunmuyor.")
         return
 
-    await message.answer(f"{len(rows)} adet bekleyen fotograf gonderiliyor...")
-    for sub_id, uid, username, full_name, file_id, caption, _ in rows:
-        sender = f"@{username}" if username else (full_name or str(uid))
+    await message.answer(f"{len(rows)} adet onay bekleyen icerik gonderiliyor...")
+    for sub_id, uid, username, full_name, media_type, file_id, caption in rows:
+        sender = fmt_telegram_name(int(uid), username, full_name)
+        tur_etiket = "Video" if media_type == "video" else "Fotograf"
         info_caption = (
-            f"Bekleyen Fotograf #{sub_id}\n"
-            f"Gonderen: {sender} [{uid}]\n"
+            f"Bekleyen {tur_etiket} #{sub_id}\n"
+            f"Gonderen: {sender}\n"
             f"Aciklama: {caption or '-'}"
         )
         try:
-            await bot.send_photo(
-                chat_id=ADMIN_ID,
-                photo=file_id,
-                caption=info_caption,
-                reply_markup=build_moderation_keyboard(sub_id, "photo"),
-            )
+            if media_type == "video":
+                await bot.send_video(
+                    chat_id=ADMIN_ID,
+                    video=file_id,
+                    caption=info_caption[:1024],
+                    reply_markup=build_moderation_keyboard(int(sub_id), "video"),
+                )
+            else:
+                await bot.send_photo(
+                    chat_id=ADMIN_ID,
+                    photo=file_id,
+                    caption=info_caption[:1024],
+                    reply_markup=build_moderation_keyboard(int(sub_id), "photo"),
+                )
             await asyncio.sleep(0.25)
         except Exception as exc:
-            logger.warning("Bekleyen fotograf #%s gonderilemedi: %s", sub_id, exc)
+            logger.warning("Bekleyen icerik #%s gonderilemedi: %s", sub_id, exc)
 
 
 @router.message(Command("onayla"))
@@ -1709,15 +2018,15 @@ async def handle_media(message: Message, bot: Bot) -> None:
         caption=message.caption,
     )
 
-    user_label = (
-        f"@{message.from_user.username}"
-        if message.from_user.username
-        else f"{message.from_user.full_name} ({message.from_user.id})"
+    user_label = fmt_telegram_name(
+        message.from_user.id,
+        message.from_user.username,
+        message.from_user.full_name,
     )
     pts_str = fmt_pts(get_reward_for_media(media_type))
     admin_text = (
         f"Yeni gonderi #{submission_id} [{media_type}, +{pts_str} puan]\n"
-        f"Kullanici: {user_label} [ID: {message.from_user.id}]\n"
+        f"Kullanici: {user_label}\n"
         f"Aciklama: {message.caption or '-'}"
     )
 
@@ -1726,14 +2035,14 @@ async def handle_media(message: Message, bot: Bot) -> None:
             await bot.send_photo(
                 chat_id=ADMIN_ID,
                 photo=file_id,
-                caption=admin_text,
+                caption=admin_text[:1024],
                 reply_markup=build_moderation_keyboard(submission_id, "photo"),
             )
         else:
             await bot.send_video(
                 chat_id=ADMIN_ID,
                 video=file_id,
-                caption=admin_text,
+                caption=admin_text[:1024],
                 reply_markup=build_moderation_keyboard(submission_id, "video"),
             )
         await message.answer(f"Gonderin #{submission_id} alindi ve admin onayina iletildi.")
@@ -1769,8 +2078,7 @@ async def cb_approve(callback: CallbackQuery, bot: Bot) -> None:
     if callback.message:
         suffix = " (Kanala atildi)" if shared else ""
         await callback.message.edit_caption(
-            caption=(callback.message.caption or "")
-            + f"\n\nDurum: ONAYLANDI (+{reward_str} puan){suffix}"
+            caption=((callback.message.caption or "") + f"\n\nDurum: ONAYLANDI (+{reward_str} puan){suffix}")[:1024]
         )
     if target_user_id:
         try:
@@ -1804,7 +2112,7 @@ async def cb_reject(callback: CallbackQuery, bot: Bot) -> None:
 
     if callback.message:
         await callback.message.edit_caption(
-            caption=(callback.message.caption or "") + "\n\nDurum: REDDEDILDI"
+            caption=((callback.message.caption or "") + "\n\nDurum: REDDEDILDI")[:1024]
         )
     if target_user_id:
         try:
@@ -1816,6 +2124,44 @@ async def cb_reject(callback: CallbackQuery, bot: Bot) -> None:
             logger.warning("Kullaniciya red bildirimi gonderilemedi: %s", exc)
 
     await callback.answer("Reddedildi.")
+
+
+@router.callback_query(F.data.startswith(("delapprove:", "delreject:")))
+async def cb_delete_request_action(callback: CallbackQuery, bot: Bot) -> None:
+    if not callback.from_user or callback.from_user.id != ADMIN_ID:
+        await callback.answer("Bu islem sadece admin icindir.", show_alert=True)
+        return
+
+    parts = (callback.data or "").split(":")
+    if len(parts) != 2 or not parts[1].isdigit():
+        await callback.answer("Gecersiz veri.", show_alert=True)
+        return
+
+    action, req_id = parts[0], int(parts[1])
+    approve_delete = action == "delapprove"
+    ok, result_msg, sub_id, requester_id = resolve_delete_request(req_id, approve_delete=approve_delete)
+    if not ok:
+        await callback.answer(result_msg, show_alert=True)
+        return
+
+    status_tag = "SILME ONAYLANDI" if approve_delete else "SILME REDDEDILDI"
+    if callback.message:
+        await callback.message.edit_caption(
+            caption=((callback.message.caption or "") + f"\n\nDurum: {status_tag}")[:1024]
+        )
+
+    if requester_id and sub_id:
+        user_note = (
+            f"Gonderi #{sub_id} icin silme talebin (#{req_id}) onaylandi."
+            if approve_delete
+            else f"Gonderi #{sub_id} icin silme talebin (#{req_id}) reddedildi."
+        )
+        try:
+            await bot.send_message(chat_id=requester_id, text=user_note)
+        except Exception as exc:
+            logger.warning("Kullaniciya silme talebi sonucu gonderilemedi: %s", exc)
+
+    await callback.answer(status_tag)
 
 
 async def main() -> None:
