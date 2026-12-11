@@ -20,6 +20,7 @@ ADMIN_ID_RAW = os.environ.get("ADMIN_ID", "").strip()
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 DEFAULT_CHANNEL_ID_RAW = os.environ.get("CHANNEL_ID", "").strip()
 GROUP_INVITE_LINK = os.environ.get("GROUP_LINK", "https://t.me/").strip()
+RENDER_EXTERNAL_URL = os.environ.get("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
 
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN ortam degiskeni eksik.")
@@ -37,6 +38,7 @@ GALLERY_COST_POINTS = 1.0
 SHARE_COOLDOWN_HOURS = 24
 DAILY_COOLDOWN_HOURS = 24
 DEFAULT_GALLERY_GOAL = 500
+KEEP_ALIVE_INTERVAL_SECONDS = 600  # 10 dakika
 
 HISTORY_PERIODS: dict[str, tuple[str, timedelta]] = {
     "10m": ("Son 10 Dakika", timedelta(minutes=10)),
@@ -93,6 +95,27 @@ def _start_health_server() -> None:
     port = int(os.environ.get("PORT", "10000"))
     server = ThreadingHTTPServer(("0.0.0.0", port), _HealthHandler)
     server.serve_forever()
+
+
+async def keep_alive_loop() -> None:
+    if not RENDER_EXTERNAL_URL:
+        logger.info("RENDER_EXTERNAL_URL tanimli degil, keep-alive dongusu pasif.")
+        return
+
+    ping_url = f"{RENDER_EXTERNAL_URL}/"
+    session = AiohttpSession(timeout=20)
+    try:
+        while True:
+            await asyncio.sleep(KEEP_ALIVE_INTERVAL_SECONDS)
+            try:
+                async with session._session.get(ping_url) as resp:  # type: ignore[union-attr]
+                    logger.info("Keep-alive istegi gonderildi (%s) -> HTTP %s", ping_url, resp.status)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Keep-alive istegi basarisiz (%s): %s", ping_url, exc)
+    finally:
+        await session.close()
 
 
 def get_db_connection():
@@ -2656,7 +2679,14 @@ async def main() -> None:
     bot = Bot(token=BOT_TOKEN, session=session)
     dp = Dispatcher()
     dp.include_router(router)
-    await dp.start_polling(bot, polling_timeout=30)
+
+    keep_alive_task = asyncio.create_task(keep_alive_loop())
+    try:
+        await dp.start_polling(bot, polling_timeout=30)
+    finally:
+        keep_alive_task.cancel()
+        await asyncio.gather(keep_alive_task, return_exceptions=True)
+        await bot.session.close()
 
 
 if __name__ == "__main__":
