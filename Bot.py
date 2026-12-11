@@ -36,6 +36,8 @@ DAILY_COOLDOWN_HOURS = 24
 DEFAULT_GALLERY_GOAL = 500
 
 router = Router()
+# Kullanici bazinda gorulmus onayli gonderi ID'leri: {user_id: [sub_id, ...]}
+shown_gallery_history: dict[int, list[int]] = {}
 
 
 def fmt_pts(value: float) -> str:
@@ -482,22 +484,57 @@ def get_approved_photo_count() -> int:
             return int(row[0]) if row else 0
 
 
-def get_random_approved_photo() -> tuple[int, str, str | None] | None:
+def get_random_approved_photo(user_id: int | None = None) -> tuple[int, str, str | None] | None:
+    seen = shown_gallery_history.get(user_id, []) if user_id is not None else []
     with get_db_connection() as conn:
         with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT id, file_id, caption
-                FROM submissions
-                WHERE media_type = 'photo' AND status = 'approved'
-                ORDER BY RANDOM()
-                LIMIT 1;
-                """
-            )
-            row = cur.fetchone()
+            if seen:
+                cur.execute(
+                    """
+                    SELECT id, file_id, caption
+                    FROM submissions
+                    WHERE media_type = 'photo'
+                      AND status = 'approved'
+                      AND NOT (id = ANY(%s))
+                    ORDER BY RANDOM()
+                    LIMIT 1;
+                    """,
+                    (seen,),
+                )
+                row = cur.fetchone()
+                if not row and user_id is not None:
+                    shown_gallery_history[user_id] = []
+                    cur.execute(
+                        """
+                        SELECT id, file_id, caption
+                        FROM submissions
+                        WHERE media_type = 'photo' AND status = 'approved'
+                        ORDER BY RANDOM()
+                        LIMIT 1;
+                        """
+                    )
+                    row = cur.fetchone()
+            else:
+                cur.execute(
+                    """
+                    SELECT id, file_id, caption
+                    FROM submissions
+                    WHERE media_type = 'photo' AND status = 'approved'
+                    ORDER BY RANDOM()
+                    LIMIT 1;
+                    """
+                )
+                row = cur.fetchone()
+
             if not row:
                 return None
-            return int(row[0]), row[1], row[2]
+
+            sub_id, file_id, caption = int(row[0]), row[1], row[2]
+            if user_id is not None:
+                history = shown_gallery_history.setdefault(user_id, [])
+                if sub_id not in history:
+                    history.append(sub_id)
+            return sub_id, file_id, caption
 
 
 def create_submission(user_id: int, media_type: str, file_id: str, caption: str | None) -> int:
@@ -629,9 +666,19 @@ async def publish_to_channel(
     channel_caption = caption or f"Gonderi #{submission_id}"
     try:
         if media_type == "video":
-            await bot.send_video(chat_id=channel_id, video=file_id, caption=channel_caption)
+            await bot.send_video(
+                chat_id=channel_id,
+                video=file_id,
+                caption=channel_caption,
+                protect_content=True,
+            )
         else:
-            await bot.send_photo(chat_id=channel_id, photo=file_id, caption=channel_caption)
+            await bot.send_photo(
+                chat_id=channel_id,
+                photo=file_id,
+                caption=channel_caption,
+                protect_content=True,
+            )
         return True
     except Exception as exc:
         logger.warning("Onaylanan gonderi #%s kanala (%s) atilamadi: %s", submission_id, channel_id, exc)
@@ -757,13 +804,19 @@ async def cmd_gallery(message: Message, bot: Bot) -> None:
     if message.from_user and is_user_banned(message.from_user.id):
         await message.answer("Hesabin bot kullanimina kapatilmistir.")
         return
-    item = get_random_approved_photo()
+    uid = message.from_user.id if message.from_user else None
+    item = get_random_approved_photo(user_id=uid)
     if not item:
         await message.answer("Galeride henuz onaylanmis fotograf bulunmuyor.")
         return
     sub_id, file_id, caption = item
     text = f"Galeri #{sub_id}" + (f"\n{caption}" if caption else "")
-    await bot.send_photo(chat_id=message.chat.id, photo=file_id, caption=text)
+    await bot.send_photo(
+        chat_id=message.chat.id,
+        photo=file_id,
+        caption=text,
+        protect_content=True,
+    )
 
 
 @router.message(Command("profil"))
