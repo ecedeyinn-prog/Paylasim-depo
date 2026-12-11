@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import logging
 import os
+import random
 import re
 import threading
 
@@ -37,6 +38,8 @@ SHARE_REWARD_POINTS = 2.0
 DAILY_REWARD_POINTS = 1.0
 PHOTO_COST_POINTS = 1.0
 VIDEO_COST_POINTS = 2.0
+BOX_COST_POINTS = 1.0
+TRANSFER_FEE_POINTS = 0.5
 SHARE_COOLDOWN_HOURS = 24
 DAILY_COOLDOWN_HOURS = 24
 DEFAULT_GALLERY_GOAL = 500
@@ -52,6 +55,13 @@ SUPPORT_CATEGORIES: dict[str, str] = {
     "yorum": "Yorum / Oneri",
 }
 
+REQUEST_TOPICS: dict[str, str] = {
+    "manzara": "Manzara / Doga",
+    "komik": "Komik / Eglenceli",
+    "estetik": "Estetik / Konsept",
+    "ozel": "Ozel Seri",
+}
+
 DELETE_REASONS: dict[str, str] = {
     "hatali": "Hatali yukledim",
     "kaldir": "Kaldirilmasini istiyorum",
@@ -59,7 +69,7 @@ DELETE_REASONS: dict[str, str] = {
 
 QUICK_ANNOUNCEMENTS: dict[str, str] = {
     "havuz": "Galeri havuzuna yeni onayli icerikler eklendi! /fotograf veya /video butonlariyla hemen inceleyebilirsin.",
-    "odul": "Gunluk odul ve paylasim puanlarini kontrol etmeyi unutma!",
+    "odul": "Gunluk odul, seri bonusu ve paylasim puanlarini kontrol etmeyi unutma!",
     "bakim": "Bot kisa sureli bakim/guncelleme islemlerinden gecmektedir. Anlayisin icin tesekkurler.",
 }
 
@@ -72,12 +82,18 @@ HISTORY_PERIODS: dict[str, tuple[str, timedelta]] = {
     "all": ("Tum Zamanlar", timedelta(days=36500)),
 }
 
-# Kullanici ve admin beklenti durumlari (mesaj tabanli buton akislari icin)
+# Kullanici ve admin beklenti durumlari
 pending_support_category: dict[int, str] = {}
 pending_custom_delete_sub: dict[int, int] = {}
 pending_admin_reply_ticket: dict[int, int] = {}
 pending_admin_dm_user: dict[int, int] = {}
+pending_admin_gift_note_sub: dict[int, int] = {}
+pending_admin_goal_set: set[int] = set()
 pending_admin_broadcast: set[int] = set()
+pending_user_transfer_target: dict[int, int] = {}
+pending_user_custom_topic: set[int] = set()
+# Aktif admin <-> kullanici canli sohbet eslesmeleri: {user_id: active_flag}
+active_dm_chats: set[int] = set()
 
 router = Router()
 
@@ -196,6 +212,7 @@ def init_db() -> None:
                     full_name TEXT,
                     points DOUBLE PRECISION NOT NULL DEFAULT 0,
                     is_banned BOOLEAN NOT NULL DEFAULT FALSE,
+                    streak_count INTEGER NOT NULL DEFAULT 0,
                     last_share_at TIMESTAMPTZ,
                     last_daily_at TIMESTAMPTZ,
                     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -204,6 +221,7 @@ def init_db() -> None:
             )
             cur.execute("ALTER TABLE users ALTER COLUMN points TYPE DOUBLE PRECISION;")
             cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_banned BOOLEAN NOT NULL DEFAULT FALSE;")
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS streak_count INTEGER NOT NULL DEFAULT 0;")
             cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS last_share_at TIMESTAMPTZ;")
             cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS last_daily_at TIMESTAMPTZ;")
 
@@ -437,17 +455,82 @@ def get_recent_users(limit: int = 8) -> list[tuple[int, str | None, str | None, 
             return [(int(r[0]), r[1], r[2], float(r[3]), bool(r[4])) for r in cur.fetchall()]
 
 
-def get_user_summary(user_id: int) -> tuple[int, str | None, str | None, float, bool] | None:
+def search_users_by_query(query: str, limit: int = 8) -> list[tuple[int, str | None, str | None, float, bool]]:
+    cleaned = query.strip()
+    if not cleaned:
+        return []
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            if cleaned.isdigit():
+                cur.execute(
+                    """
+                    SELECT user_id, username, full_name, points, is_banned
+                    FROM users
+                    WHERE user_id = %s
+                    LIMIT %s;
+                    """,
+                    (int(cleaned), limit),
+                )
+                rows = cur.fetchall()
+                if rows:
+                    return [(int(r[0]), r[1], r[2], float(r[3]), bool(r[4])) for r in rows]
+                return [(int(cleaned), None, f"ID:{cleaned}", 0.0, False)]
+
+            pattern = f"%{cleaned.lstrip('@').lower()}%"
+            cur.execute(
+                """
+                SELECT user_id, username, full_name, points, is_banned
+                FROM users
+                WHERE LOWER(COALESCE(username, '')) LIKE %s
+                   OR LOWER(COALESCE(full_name, '')) LIKE %s
+                ORDER BY updated_at DESC
+                LIMIT %s;
+                """,
+                (pattern, pattern, limit),
+            )
+            return [(int(r[0]), r[1], r[2], float(r[3]), bool(r[4])) for r in cur.fetchall()]
+
+
+def get_suspicious_users(limit: int = 10) -> list[tuple[int, str | None, str | None, int, int, int]]:
     with get_db_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT user_id, username, full_name, points, is_banned FROM users WHERE user_id = %s;",
+                """
+                SELECT
+                    u.user_id,
+                    u.username,
+                    u.full_name,
+                    COUNT(*) FILTER (WHERE s.status = 'rejected') AS rej_cnt,
+                    (SELECT COUNT(*) FROM delete_requests dr WHERE dr.requester_user_id = u.user_id) AS del_cnt,
+                    (SELECT COUNT(*) FROM support_tickets st WHERE st.user_id = u.user_id) AS sup_cnt
+                FROM users u
+                LEFT JOIN submissions s ON s.user_id = u.user_id
+                GROUP BY u.user_id, u.username, u.full_name
+                HAVING COUNT(*) FILTER (WHERE s.status = 'rejected') >= 2
+                    OR (SELECT COUNT(*) FROM delete_requests dr WHERE dr.requester_user_id = u.user_id) >= 2
+                    OR (SELECT COUNT(*) FROM support_tickets st WHERE st.user_id = u.user_id) >= 3
+                ORDER BY rej_cnt DESC, del_cnt DESC, sup_cnt DESC
+                LIMIT %s;
+                """,
+                (limit,),
+            )
+            return [
+                (int(r[0]), r[1], r[2], int(r[3]), int(r[4]), int(r[5]))
+                for r in cur.fetchall()
+            ]
+
+
+def get_user_summary(user_id: int) -> tuple[int, str | None, str | None, float, bool, int] | None:
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT user_id, username, full_name, points, is_banned, streak_count FROM users WHERE user_id = %s;",
                 (user_id,),
             )
             row = cur.fetchone()
             if not row:
                 return None
-            return int(row[0]), row[1], row[2], float(row[3]), bool(row[4])
+            return int(row[0]), row[1], row[2], float(row[3]), bool(row[4]), int(row[5] or 0)
 
 
 def resolve_user_by_query(query: str) -> tuple[int, str | None, str | None] | None:
@@ -515,7 +598,7 @@ def get_user_points(user_id: int) -> float:
             return float(row[0]) if row else 0.0
 
 
-def spend_gallery_points(user_id: int, cost: float) -> tuple[bool, float]:
+def spend_points_atomic(user_id: int, cost: float) -> tuple[bool, float]:
     if cost <= 0:
         return True, get_user_points(user_id)
     with get_db_connection() as conn:
@@ -541,6 +624,58 @@ def spend_gallery_points(user_id: int, cost: float) -> tuple[bool, float]:
             return False, current
 
 
+def spend_gallery_points(user_id: int, cost: float) -> tuple[bool, float]:
+    return spend_points_atomic(user_id, cost)
+
+
+def transfer_user_points(sender_id: int, receiver_id: int, amount: float) -> tuple[bool, str]:
+    if sender_id == receiver_id:
+        return False, "Kendine puan gonderemezsin."
+    if amount <= 0:
+        return False, "Puan miktari 0'dan buyuk olmali."
+    total_needed = round(amount + TRANSFER_FEE_POINTS, 4)
+
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE users
+                SET points = points - %s,
+                    updated_at = NOW()
+                WHERE user_id = %s
+                  AND points >= %s
+                RETURNING points;
+                """,
+                (total_needed, sender_id, total_needed),
+            )
+            sender_row = cur.fetchone()
+            if not sender_row:
+                return (
+                    False,
+                    f"Yetersiz puan. Transfer + {fmt_pts(TRANSFER_FEE_POINTS)} komisyon icin toplam {fmt_pts(total_needed)} puan gerekli.",
+                )
+
+            cur.execute(
+                """
+                INSERT INTO users (user_id, points)
+                VALUES (%s, %s)
+                ON CONFLICT (user_id) DO UPDATE
+                SET points = users.points + %s,
+                    updated_at = NOW()
+                RETURNING points;
+                """,
+                (receiver_id, amount, amount),
+            )
+            recv_row = cur.fetchone()
+            recv_pts = float(recv_row[0]) if recv_row else amount
+            sender_pts = float(sender_row[0])
+            return (
+                True,
+                f"Transfer tamamlandi! {fmt_pts(amount)} puan gonderildi ({fmt_pts(TRANSFER_FEE_POINTS)} komisyon).\n"
+                f"Kalan puanin: {fmt_pts(sender_pts)} | Alici yeni puani: {fmt_pts(recv_pts)}",
+            )
+
+
 def adjust_user_points(user_id: int, delta: float) -> float:
     with get_db_connection() as conn:
         with conn.cursor() as cur:
@@ -562,7 +697,7 @@ def adjust_user_points(user_id: int, delta: float) -> float:
 def reset_all_points() -> int:
     with get_db_connection() as conn:
         with conn.cursor() as cur:
-            cur.execute("UPDATE users SET points = 0, updated_at = NOW();")
+            cur.execute("UPDATE users SET points = 0, streak_count = 0, updated_at = NOW();")
             return cur.rowcount
 
 
@@ -689,14 +824,68 @@ def claim_share_reward(user_id: int) -> tuple[bool, float, str]:
 
 
 def claim_daily_reward(user_id: int) -> tuple[bool, float, str]:
-    return _claim_cooldown_reward(
-        user_id=user_id,
-        col_name="last_daily_at",
-        cooldown_hours=DAILY_COOLDOWN_HOURS,
-        reward_points=DAILY_REWARD_POINTS,
-        already_msg_prefix="Gunluk odulunu zaten aldin.",
-        success_msg_prefix="Gunluk giris odulu olarak",
-    )
+    now = datetime.now(timezone.utc)
+    cooldown = timedelta(hours=DAILY_COOLDOWN_HOURS)
+    streak_window = timedelta(hours=48)
+
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT points, last_daily_at, streak_count FROM users WHERE user_id = %s;",
+                (user_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return False, 0.0, "Kullanici kaydi bulunamadi. Once /start yaz."
+
+            current_points = float(row[0])
+            last_dt = row[1]
+            prev_streak = int(row[2] or 0)
+
+            if last_dt is not None:
+                if last_dt.tzinfo is None:
+                    last_dt = last_dt.replace(tzinfo=timezone.utc)
+                elapsed = now - last_dt
+                if elapsed < cooldown:
+                    remaining = cooldown - elapsed
+                    hours = int(remaining.total_seconds() // 3600)
+                    minutes = int((remaining.total_seconds() % 3600) // 60)
+                    return (
+                        False,
+                        current_points,
+                        f"Gunluk odulunu zaten aldin. Tekrar almak icin {hours} sa {minutes} dk beklemelisin.",
+                    )
+                new_streak = (prev_streak + 1) if elapsed <= streak_window else 1
+            else:
+                new_streak = 1
+
+            bonus = 0.0
+            if new_streak >= 7:
+                bonus = 2.0
+            elif new_streak >= 3:
+                bonus = 0.5
+
+            total_gain = round(DAILY_REWARD_POINTS + bonus, 4)
+            cur.execute(
+                """
+                UPDATE users
+                SET points = points + %s,
+                    last_daily_at = %s,
+                    streak_count = %s,
+                    updated_at = NOW()
+                WHERE user_id = %s
+                RETURNING points;
+                """,
+                (total_gain, now, new_streak, user_id),
+            )
+            updated = cur.fetchone()
+            new_points = float(updated[0]) if updated else current_points + total_gain
+            bonus_note = f" (Seri #{new_streak} bonusu +{fmt_pts(bonus)})" if bonus > 0 else f" (Seri #{new_streak})"
+            return (
+                True,
+                new_points,
+                f"Gunluk odul olarak +{fmt_pts(total_gain)} puan kazandin{bonus_note}! Yeni puanin: {fmt_pts(new_points)}",
+            )
 
 
 def get_top_users(limit: int = 10) -> list[tuple[int, str | None, str | None, float]]:
@@ -1051,6 +1240,8 @@ def get_gallery_history_logs(
                         ru.username,
                         ru.full_name,
                         g.submission_id,
+                        s.file_id,
+                        s.caption,
                         s.user_id,
                         ou.username,
                         ou.full_name,
@@ -1074,6 +1265,8 @@ def get_gallery_history_logs(
                         ru.username,
                         ru.full_name,
                         g.submission_id,
+                        s.file_id,
+                        s.caption,
                         s.user_id,
                         ou.username,
                         ou.full_name,
@@ -1517,6 +1710,30 @@ async def publish_to_channel(
         return False
 
 
+async def _start_admin_dm_session(bot: Bot, chat_id: int, target_uid: int) -> None:
+    pending_admin_dm_user[ADMIN_ID] = target_uid
+    pending_admin_reply_ticket.pop(ADMIN_ID, None)
+    pending_admin_gift_note_sub.pop(ADMIN_ID, None)
+    pending_admin_broadcast.discard(ADMIN_ID)
+    pending_admin_goal_set.discard(ADMIN_ID)
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="Sohbeti Bitir", callback_data=f"dmend:{target_uid}"),
+                InlineKeyboardButton(text="Iptal", callback_data="cancel_pending"),
+            ]
+        ]
+    )
+    await bot.send_message(
+        chat_id=chat_id,
+        text=f"Kullanici ID:{target_uid} ile sohbet modu hazir.\n"
+        "Yazdigin mesaj kullaniciya gider; kullanici cevap verdikce buraya gelir. "
+        "Bitirmek icin 'Sohbeti Bitir' butonuna basabilirsin.",
+        reply_markup=kb,
+    )
+
+
 async def gift_photo_to_all_users(bot: Bot, chat_id: int, sub_id: int, custom_note: str | None = None) -> None:
     photo_row = await run_db(get_photo_submission_by_id, sub_id)
     if not photo_row:
@@ -1568,6 +1785,40 @@ async def gift_photo_to_all_users(bot: Bot, chat_id: int, sub_id: int, custom_no
     )
 
 
+async def _prompt_gift_message_step(bot: Bot, chat_id: int, sub_id: int) -> None:
+    photo_row = await run_db(get_photo_submission_by_id, sub_id)
+    if not photo_row:
+        await bot.send_message(chat_id=chat_id, text=f"#{sub_id} numarali bir fotograf kaydi bulunamadi.")
+        return
+
+    _, _, original_caption, status = photo_row
+    if status != "approved":
+        await bot.send_message(
+            chat_id=chat_id,
+            text=f"Gonderi #{sub_id} onayli degil (mevcut durum: {status}).",
+        )
+        return
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="Uyeler Icin Mesaj Yaz", callback_data=f"giftask:write:{sub_id}"),
+                InlineKeyboardButton(text="Mevcut Notla Hemen Gonder", callback_data=f"giftask:skip:{sub_id}"),
+            ],
+            [
+                InlineKeyboardButton(text="Vazgec / Iptal", callback_data="cancel_pending"),
+            ],
+        ]
+    )
+    await bot.send_message(
+        chat_id=chat_id,
+        text=f"Hediye Galeri #{sub_id} dagitimi oncesi son adim:\n"
+        f"Mevcut not: {original_caption or '-'}\n"
+        "Uyelere ozel bir hediye mesaji yazmak ister misin?",
+        reply_markup=kb,
+    )
+
+
 async def broadcast_text_to_all(bot: Bot, chat_id: int, announcement: str) -> None:
     user_ids = await run_db(get_all_user_ids)
     sent = 0
@@ -1597,6 +1848,33 @@ async def _send_chunked_messages(bot: Bot, chat_id: int, lines: list[str], max_l
             current_len += add_len
     if chunk:
         await bot.send_message(chat_id=chat_id, text="\n".join(chunk))
+
+
+async def _send_gallery_logs_visual(bot: Bot, chat_id: int, rows: list[tuple], header: str) -> None:
+    await bot.send_message(chat_id=chat_id, text=header)
+    for _, r_uid, r_user, r_name, sub_id, file_id, caption, o_uid, o_user, o_name, sent_at in rows:
+        alici = fmt_user_with_username(int(r_uid), r_user, r_name) if r_uid is not None else "-"
+        gonderen = fmt_user_with_username(int(o_uid), o_user, o_name) if o_uid is not None else "-"
+        tarih = sent_at.strftime("%d.%m.%Y %H:%M") if hasattr(sent_at, "strftime") else str(sent_at)
+        info_text = (
+            f"Galeri #{sub_id}\n"
+            f"Alan Kisi: {alici}\n"
+            f"Ekleyen: {gonderen}\n"
+            f"Tarih: {tarih}"
+            + (f"\nNot: {caption}" if caption else "")
+        )
+        try:
+            if file_id:
+                await bot.send_photo(
+                    chat_id=chat_id,
+                    photo=file_id,
+                    caption=info_text[:1024],
+                )
+            else:
+                await bot.send_message(chat_id=chat_id, text=info_text)
+            await asyncio.sleep(0.25)
+        except Exception as exc:
+            logger.warning("Galeri gecmisi (#%s) gonderilemedi: %s", sub_id, exc)
 
 
 async def _build_stats_text() -> str:
@@ -1650,13 +1928,20 @@ def build_user_main_menu_keyboard() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(
-                    text=f"Gunluk (+{fmt_pts(DAILY_REWARD_POINTS)}p)",
+                    text=f"Gunluk / Seri (+{fmt_pts(DAILY_REWARD_POINTS)}p)",
                     callback_data="umenu:daily",
                 ),
+                InlineKeyboardButton(
+                    text=f"Sans Kutusu ({fmt_pts(BOX_COST_POINTS)}p)",
+                    callback_data="umenu:box",
+                ),
+            ],
+            [
                 InlineKeyboardButton(
                     text=f"Paylas (+{fmt_pts(SHARE_REWARD_POINTS)}p)",
                     callback_data="umenu:share",
                 ),
+                InlineKeyboardButton(text="Konu Istegi", callback_data="umenu:topic"),
             ],
             [
                 InlineKeyboardButton(text="Profilim", callback_data="umenu:profile"),
@@ -1681,6 +1966,24 @@ def build_support_category_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="Destek", callback_data="supcat:destek"),
                 InlineKeyboardButton(text="Yorum / Oneri", callback_data="supcat:yorum"),
             ]
+        ]
+    )
+
+
+def build_topic_request_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="Manzara / Doga", callback_data="treq:manzara"),
+                InlineKeyboardButton(text="Komik / Eglenceli", callback_data="treq:komik"),
+            ],
+            [
+                InlineKeyboardButton(text="Estetik / Konsept", callback_data="treq:estetik"),
+                InlineKeyboardButton(text="Ozel Seri", callback_data="treq:ozel"),
+            ],
+            [
+                InlineKeyboardButton(text="Kendi Konumu Yaz", callback_data="treq:custom"),
+            ],
         ]
     )
 
@@ -1721,7 +2024,11 @@ def build_admin_panel_keyboard() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(text="Kullanici Islemleri", callback_data="apanel:users"),
+                InlineKeyboardButton(text="Supheli Kullanicilar", callback_data="apanel:suspicious"),
+            ],
+            [
                 InlineKeyboardButton(text="Hediye Gonder", callback_data="apanel:gift_menu"),
+                InlineKeyboardButton(text="Hedef Ayarla", callback_data="apanel:goal_menu"),
             ],
             [
                 InlineKeyboardButton(text="Rastgele 1 Foto", callback_data="apanel:rand:1"),
@@ -1808,7 +2115,7 @@ def build_user_manage_keyboard(target_uid: int, is_banned: bool) -> InlineKeyboa
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="Mesaj At", callback_data=f"umg:dm:{target_uid}"),
+                InlineKeyboardButton(text="Mesaj At / Sohbet Ac", callback_data=f"umg:dm:{target_uid}"),
                 ban_btn,
             ],
             [
@@ -1938,7 +2245,7 @@ async def _send_gift_picker(bot: Bot, chat_id: int) -> None:
             inline_keyboard=[
                 [
                     InlineKeyboardButton(
-                        text=f"#{sub_id} Fotoyu Tum Uyeleri Hediye Et",
+                        text=f"#{sub_id} Fotoyu Hediye Et (Mesaj Sor)",
                         callback_data=f"giftnow:{sub_id}",
                     )
                 ]
@@ -2064,6 +2371,48 @@ async def _deliver_media_to_user(
     except Exception:
         await run_db(adjust_user_points, user_id, cost)
         raise
+
+
+async def _run_mystery_box(bot: Bot, chat_id: int, user_id: int, username: str | None, full_name: str | None) -> None:
+    if await run_db(is_user_banned, user_id):
+        await bot.send_message(chat_id=chat_id, text="Hesabin bot kullanimina kapatilmistir.")
+        return
+    await run_db(upsert_user, user_id, username, full_name)
+
+    paid, rem_pts = await run_db(spend_points_atomic, user_id, BOX_COST_POINTS)
+    if not paid:
+        await bot.send_message(
+            chat_id=chat_id,
+            text=f"Sans Kutusu icin {fmt_pts(BOX_COST_POINTS)} puan gerekli. Mevcut puanin: {fmt_pts(rem_pts)}",
+        )
+        return
+
+    roll = random.random()
+    if roll < 0.25:
+        bonus = 2.0
+        new_pts = await run_db(adjust_user_points, user_id, bonus)
+        msg = f"Sans Kutusu! Buyuk odul: +{fmt_pts(bonus)} puan kazandin! Yeni puanin: {fmt_pts(new_pts)}"
+    elif roll < 0.60:
+        bonus = 1.0
+        new_pts = await run_db(adjust_user_points, user_id, bonus)
+        msg = f"Sans Kutusu! Yatırdigin puan geri geldi: +{fmt_pts(bonus)} puan! Yeni puanin: {fmt_pts(new_pts)}"
+    elif roll < 0.80:
+        item = await run_db(get_random_approved_media, recipient_user_id=user_id, media_type="photo")
+        if item:
+            sub_id, file_id, caption = item
+            await bot.send_photo(
+                chat_id=chat_id,
+                photo=file_id,
+                caption=(f"Sans Kutusu Hediyesi! Ucretsiz Fotograf #{sub_id}" + (f"\n{caption}" if caption else ""))[:1024],
+                protect_content=True,
+            )
+            await run_db(record_gallery_sent, recipient_user_id=user_id, submission_id=sub_id)
+            return
+        msg = f"Sans Kutusu! Havuzda foto olmadigi icin {fmt_pts(BOX_COST_POINTS)} puan iade edildi. Puanin: {fmt_pts(await run_db(adjust_user_points, user_id, BOX_COST_POINTS))}"
+    else:
+        msg = f"Sans Kutusu bos cikti (-{fmt_pts(BOX_COST_POINTS)} puan). Kalan puanin: {fmt_pts(rem_pts)}"
+
+    await bot.send_message(chat_id=chat_id, text=msg, reply_markup=build_media_picker_keyboard())
 
 
 def build_support_ticket_keyboard(ticket_id: int) -> InlineKeyboardMarkup:
@@ -2245,6 +2594,60 @@ def build_share_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+@router.callback_query(F.data == "cancel_pending")
+async def cb_cancel_pending(callback: CallbackQuery) -> None:
+    if not callback.from_user:
+        return
+    uid = callback.from_user.id
+    pending_support_category.pop(uid, None)
+    pending_custom_delete_sub.pop(uid, None)
+    pending_user_transfer_target.pop(uid, None)
+    pending_user_custom_topic.discard(uid)
+    if uid == ADMIN_ID:
+        pending_admin_reply_ticket.pop(ADMIN_ID, None)
+        pending_admin_dm_user.pop(ADMIN_ID, None)
+        pending_admin_gift_note_sub.pop(ADMIN_ID, None)
+        pending_admin_goal_set.discard(ADMIN_ID)
+        pending_admin_broadcast.discard(ADMIN_ID)
+    await callback.answer("Islem iptal edildi.", show_alert=True)
+    if callback.message:
+        await callback.message.edit_text("Bekleyen islem iptal edildi.", reply_markup=None)
+
+
+@router.callback_query(F.data.startswith("dmend:"))
+async def cb_end_dm_chat(callback: CallbackQuery, bot: Bot) -> None:
+    if not callback.from_user or callback.from_user.id != ADMIN_ID:
+        await callback.answer("Bu islem sadece admin icindir.", show_alert=True)
+        return
+    parts = (callback.data or "").split(":")
+    if len(parts) != 2 or not parts[1].isdigit():
+        await callback.answer("Gecersiz ID.", show_alert=True)
+        return
+    target_uid = int(parts[1])
+    active_dm_chats.discard(target_uid)
+    if pending_admin_dm_user.get(ADMIN_ID) == target_uid:
+        pending_admin_dm_user.pop(ADMIN_ID, None)
+    try:
+        await bot.send_message(chat_id=target_uid, text="Yonetici sohbeti sonlandirdi.")
+    except Exception:
+        pass
+    await callback.answer("Sohbet bitirildi.", show_alert=True)
+    if callback.message:
+        await callback.message.edit_text(f"Kullanici ID:{target_uid} ile sohbet sonlandirildi.", reply_markup=None)
+
+
+@router.callback_query(F.data == "ureply_admin")
+async def cb_user_reply_admin(callback: CallbackQuery) -> None:
+    if not callback.from_user:
+        return
+    uid = callback.from_user.id
+    if await run_db(is_user_banned, uid):
+        await callback.answer("Hesabin bot kullanimina kapatilmistir.", show_alert=True)
+        return
+    active_dm_chats.add(uid)
+    await callback.answer("Sohbet aktif. Mesajini yazabilirsin.", show_alert=True)
+
+
 @router.message(Command("start"))
 async def cmd_start(message: Message) -> None:
     if not message.from_user:
@@ -2282,7 +2685,11 @@ async def cmd_help(message: Message) -> None:
         "/hedef - Galerideki mevcut onayli gorsel sayisini ve hedefi gosterir\n"
         "/profil - Puan, siralama ve gonderi istatistiklerini ozetler\n"
         "/gonderilerim - Gonderilerini listeler ve butonla silme talebi acar\n"
-        "/gunluk - Gunluk odul/puan hakkini kazandirir\n"
+        "/gunluk - Gunluk odul ve seri bonusunu kazandirir\n"
+        "/seri - Gunluk seri durumunu ve seri bonus kurallarini gosterir\n"
+        f"/kutu - {fmt_pts(BOX_COST_POINTS)} puan ile butonlu sans kutusu acar\n"
+        "/istek - Havuz icin konu/etiket istegi gonderir\n"
+        "/puanver <id|@kullaniciadi> <puan> - Baska kullaniciya puan gonderir\n"
         "/kurallar - Galeri ve puan sistemi kurallarini gosterir\n"
         "/paylas - Grup davet baglantisini sunar ve paylasim puani kazandirir\n"
         "/resimsil [gonderi_id] [aciklama] - Butonla veya dogrudan silme talebi gonderir\n"
@@ -2292,6 +2699,10 @@ async def cmd_help(message: Message) -> None:
         text += (
             "\n\nAdmin Komutlari:\n"
             "/admin - Tek merkezli admin buton panelini acar\n"
+            "/bul <id|@kullaniciadi|ad> - Kullaniciyi arar ve mesaj/puan/yasak/gecmis butonlarini acar\n"
+            "/gonderi <id> - Belirli bir gonderiyi detayli acar ve butonlu islem sunar\n"
+            "/hedefayarla <sayi> - Galeri hedefini gunceller\n"
+            "/supheli - Cok reddedilen veya cok talep acan kullanicilari listeler\n"
             "/kullanicilar - Son kullanicilari butonla listeler ve puan/mesaj/yasak islemleri acar\n"
             "/hediyepanel - Onayli fotograflari butonla tum uyelere hediye etme menusunu acar\n"
             "/duyurupanel - Hazir veya ozel duyuru buton menusunu acar\n"
@@ -2299,7 +2710,7 @@ async def cmd_help(message: Message) -> None:
             f"/gecmis [adet] - Zaman dilimi ve foto/liste secenegiyle gecmis resimleri gosterir (varsayilan {DEFAULT_HISTORY_LIMIT}, maks {MAX_HISTORY_LIMIT})\n"
             f"/rastgelefoto [adet] - Galeriden onayli fotograflardan istenen adet kadar rastgele atar (1-{MAX_RANDOM_PHOTOS})\n"
             "/fotosil <id1> [id2 ...] - ID'si verilen fotograflari havuzdan silinmis olarak isaretler\n"
-            "/galerigecmis [adet|kullanici_id] - Botun kime hangi resmi attigini kullanici adlariyla gosterir\n"
+            "/galerigecmis [adet|kullanici_id] - Resimlerle birlikte kime hangi resmin gittigini gosterir\n"
             "/kisigecmis [kullanici_adi|id] [adet] - Butonla veya dogrudan kisi gecmisini acar\n"
             "/kimatti <gonderi_id> - Gonderiyi ekleyen kisinin telegram adini ve kullanici adini gosterir\n"
             "/silincekresimler - Silinmek istenen fotograflari onay/red butonlariyla listeler\n"
@@ -2334,6 +2745,113 @@ async def cmd_admin_panel(message: Message) -> None:
         "Asagidaki butonlarla tum islemleri hizli baslatabilirsin:",
         reply_markup=build_admin_panel_keyboard(),
     )
+
+
+@router.message(Command("bul"))
+async def cmd_find_user(message: Message) -> None:
+    if not message.from_user or message.from_user.id != ADMIN_ID:
+        return
+    parts = (message.text or "").strip().split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        await message.answer("Kullanim: /bul <id|@kullaniciadi|ad>")
+        return
+    matches = await run_db(search_users_by_query, parts[1].strip(), 8)
+    if not matches:
+        await message.answer("Eslesen kullanici bulunamadi.")
+        return
+    await message.answer(
+        "Arama Sonuclari (Yonetmek icin kullanici sec):",
+        reply_markup=build_recent_users_keyboard(matches, next_prefix="uact"),
+    )
+
+
+@router.message(Command("gonderi"))
+async def cmd_inspect_submission(message: Message, bot: Bot) -> None:
+    if not message.from_user or message.from_user.id != ADMIN_ID:
+        return
+    parts = (message.text or "").strip().split()
+    if len(parts) != 2 or not parts[1].isdigit():
+        await message.answer("Kullanim: /gonderi <gonderi_id>")
+        return
+    sub_id = int(parts[1])
+    row = await run_db(get_submission_owner_info, sub_id)
+    if not row:
+        await message.answer(f"#{sub_id} numarali gonderi bulunamadi.")
+        return
+
+    _, owner_id, owner_user, owner_name, media_type, status, caption, file_id, created_at = row
+    owner_label = fmt_user_with_username(int(owner_id), owner_user, owner_name)
+    tarih = created_at.strftime("%d.%m.%Y %H:%M") if hasattr(created_at, "strftime") else str(created_at)
+    info = (
+        f"Gonderi #{sub_id}\n"
+        f"Ekleyen: {owner_label}\n"
+        f"Tur: {media_type} | Durum: {status}\n"
+        f"Tarih: {tarih}\n"
+        f"Aciklama: {caption or '-'}"
+    )
+    kb_rows: list[list[InlineKeyboardButton]] = []
+    if status == "pending":
+        pts_str = fmt_pts(get_reward_for_media(media_type))
+        kb_rows.append(
+            [
+                InlineKeyboardButton(text=f"Onayla (+{pts_str})", callback_data=f"approve:{sub_id}:{pts_str}"),
+                InlineKeyboardButton(text="Reddet", callback_data=f"reject:{sub_id}"),
+            ]
+        )
+    if media_type == "photo" and status == "approved":
+        kb_rows.append(
+            [InlineKeyboardButton(text="Tum Uyeleri Hediye Et (Mesaj Sor)", callback_data=f"giftnow:{sub_id}")]
+        )
+    kb_rows.append(
+        [
+            InlineKeyboardButton(text="Mesaj At / Sohbet Ac", callback_data=f"umg:dm:{int(owner_id)}"),
+            InlineKeyboardButton(text="Yasakla", callback_data=f"banu:{int(owner_id)}"),
+        ]
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
+    if media_type == "photo" and file_id:
+        await bot.send_photo(chat_id=message.chat.id, photo=file_id, caption=info[:1024], reply_markup=kb)
+    elif media_type == "video" and file_id:
+        await bot.send_video(chat_id=message.chat.id, video=file_id, caption=info[:1024], reply_markup=kb, request_timeout=180)
+    else:
+        await bot.send_message(chat_id=message.chat.id, text=info, reply_markup=kb)
+
+
+@router.message(Command("hedefayarla"))
+async def cmd_set_goal(message: Message) -> None:
+    if not message.from_user or message.from_user.id != ADMIN_ID:
+        return
+    parts = (message.text or "").strip().split()
+    if len(parts) != 2 or not parts[1].isdigit() or int(parts[1]) < 1:
+        pending_admin_goal_set.add(ADMIN_ID)
+        await message.answer(
+            f"Mevcut hedef: {await run_db(get_gallery_goal)}\n"
+            "Yeni hedef sayisini yaz veya /hedefayarla <sayi> kullan:",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="Iptal", callback_data="cancel_pending")]]
+            ),
+        )
+        return
+    new_goal = int(parts[1])
+    await run_db(set_gallery_goal, new_goal)
+    await message.answer(f"Galeri hedefi {new_goal} olarak guncellendi.")
+
+
+@router.message(Command("supheli"))
+async def cmd_suspicious_users(message: Message) -> None:
+    if not message.from_user or message.from_user.id != ADMIN_ID:
+        return
+    rows = await run_db(get_suspicious_users, 8)
+    if not rows:
+        await message.answer("Supheli aktivite gosteren kullanici bulunmuyor.")
+        return
+    lines = ["Supheli / Yuksek Talep Kullanicilari:"]
+    btns: list[list[InlineKeyboardButton]] = []
+    for uid, uname, fname, rej_c, del_c, sup_c in rows:
+        label = fmt_user_with_username(uid, uname, fname)
+        lines.append(f"- {label}: Red={rej_c}, Silme={del_c}, Destek={sup_c}")
+        btns.append([InlineKeyboardButton(text=f"Yonet: {fmt_telegram_name(uid, uname, fname)}"[:48], callback_data=f"uact:{uid}")])
+    await message.answer("\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=btns))
 
 
 @router.message(Command("kullanicilar"))
@@ -2402,9 +2920,32 @@ async def cb_admin_panel(callback: CallbackQuery, bot: Bot) -> None:
             text="Son Kullanicilar (Islem yapmak icin birini sec):",
             reply_markup=build_recent_users_keyboard(recent, next_prefix="uact"),
         )
+    elif action == "suspicious":
+        await callback.answer()
+        rows = await run_db(get_suspicious_users, 8)
+        if not rows:
+            await bot.send_message(chat_id=chat_id, text="Supheli kullanici bulunmuyor.")
+            return
+        lines = ["Supheli / Yuksek Talep Kullanicilari:"]
+        btns: list[list[InlineKeyboardButton]] = []
+        for uid, uname, fname, rej_c, del_c, sup_c in rows:
+            lines.append(f"- {fmt_user_with_username(uid, uname, fname)}: Red={rej_c}, Silme={del_c}, Destek={sup_c}")
+            btns.append([InlineKeyboardButton(text=f"Yonet: {fmt_telegram_name(uid, uname, fname)}"[:48], callback_data=f"uact:{uid}")])
+        await bot.send_message(chat_id=chat_id, text="\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=btns))
     elif action == "gift_menu":
         await callback.answer("Onayli fotolar yukleniyor...")
         await _send_gift_picker(bot, chat_id)
+    elif action == "goal_menu":
+        pending_admin_goal_set.add(ADMIN_ID)
+        await callback.answer()
+        cur_goal = await run_db(get_gallery_goal)
+        await bot.send_message(
+            chat_id=chat_id,
+            text=f"Mevcut galeri hedefi: {cur_goal}\nYeni hedef sayisini yaz:",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="Iptal", callback_data="cancel_pending")]]
+            ),
+        )
     elif action == "rand" and len(parts) == 3 and parts[2].isdigit():
         cnt = int(parts[2])
         await callback.answer(f"{cnt} foto gonderiliyor...")
@@ -2418,18 +2959,17 @@ async def cb_admin_panel(callback: CallbackQuery, bot: Bot) -> None:
             reply_markup=build_gecmis_period_keyboard(DEFAULT_HISTORY_LIMIT),
         )
     elif action == "gallery_log":
-        await callback.answer("Yukleniyor...")
-        rows = await run_db(get_gallery_history_logs, limit=25, recipient_user_id=None)
+        await callback.answer("Resimler yukleniyor...")
+        rows = await run_db(get_gallery_history_logs, limit=15, recipient_user_id=None)
         if not rows:
             await bot.send_message(chat_id=chat_id, text="Kayitli galeri gonderim gecmisi bulunamadi.")
             return
-        lines = [f"Galeri Gonderim Gecmisi (Son {len(rows)}):"]
-        for _, r_uid, r_user, r_name, sub_id, o_uid, o_user, o_name, sent_at in rows:
-            alici = fmt_user_with_username(int(r_uid), r_user, r_name)
-            gonderen = fmt_user_with_username(int(o_uid), o_user, o_name) if o_uid is not None else "-"
-            zaman = sent_at.strftime("%d.%m %H:%M") if hasattr(sent_at, "strftime") else str(sent_at)
-            lines.append(f"- [{zaman}] {alici} <- Galeri #{sub_id} (Atan: {gonderen})")
-        await _send_chunked_messages(bot=bot, chat_id=chat_id, lines=lines)
+        await _send_gallery_logs_visual(
+            bot=bot,
+            chat_id=chat_id,
+            rows=rows,
+            header=f"Galeri Gonderim Gecmisi (Son {len(rows)} gonderim):",
+        )
     elif action == "broadcast_menu":
         await callback.answer()
         await bot.send_message(
@@ -2508,8 +3048,16 @@ async def cb_broadcast_menu(callback: CallbackQuery, bot: Bot) -> None:
         pending_admin_broadcast.add(ADMIN_ID)
         pending_admin_reply_ticket.pop(ADMIN_ID, None)
         pending_admin_dm_user.pop(ADMIN_ID, None)
+        pending_admin_gift_note_sub.pop(ADMIN_ID, None)
+        pending_admin_goal_set.discard(ADMIN_ID)
         await callback.answer()
-        await bot.send_message(chat_id=chat_id, text="Tum kullanicilara gonderilecek ozel duyuru metnini yaz:")
+        await bot.send_message(
+            chat_id=chat_id,
+            text="Tum kullanicilara gonderilecek ozel duyuru metnini yaz:",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="Iptal", callback_data="cancel_pending")]]
+            ),
+        )
         return
 
     msg = QUICK_ANNOUNCEMENTS.get(choice)
@@ -2531,8 +3079,41 @@ async def cb_gift_now(callback: CallbackQuery, bot: Bot) -> None:
         return
     sub_id = int(parts[1])
     chat_id = callback.message.chat.id if callback.message else ADMIN_ID
+    await callback.answer()
+    await _prompt_gift_message_step(bot, chat_id, sub_id)
+
+
+@router.callback_query(F.data.startswith("giftask:"))
+async def cb_gift_ask_mode(callback: CallbackQuery, bot: Bot) -> None:
+    if not callback.from_user or callback.from_user.id != ADMIN_ID:
+        await callback.answer("Bu islem sadece admin icindir.", show_alert=True)
+        return
+    parts = (callback.data or "").split(":")
+    if len(parts) != 3 or parts[1] not in ("write", "skip") or not parts[2].isdigit():
+        await callback.answer("Gecersiz secim.", show_alert=True)
+        return
+    mode = parts[1]
+    sub_id = int(parts[2])
+    chat_id = callback.message.chat.id if callback.message else ADMIN_ID
+
+    if mode == "write":
+        pending_admin_gift_note_sub[ADMIN_ID] = sub_id
+        pending_admin_reply_ticket.pop(ADMIN_ID, None)
+        pending_admin_dm_user.pop(ADMIN_ID, None)
+        pending_admin_broadcast.discard(ADMIN_ID)
+        pending_admin_goal_set.discard(ADMIN_ID)
+        await callback.answer()
+        await bot.send_message(
+            chat_id=chat_id,
+            text=f"Galeri #{sub_id} hediyesi icin uyelere gidecek mesaji yaz:",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="Iptal", callback_data="cancel_pending")]]
+            ),
+        )
+        return
+
     await callback.answer("Hediye gonderiliyor...")
-    await gift_photo_to_all_users(bot, chat_id, sub_id)
+    await gift_photo_to_all_users(bot, chat_id, sub_id, custom_note=None)
 
 
 @router.callback_query(F.data.startswith("uact:"))
@@ -2549,13 +3130,13 @@ async def cb_user_select_action(callback: CallbackQuery) -> None:
     if not summary:
         await callback.answer("Kullanici bulunamadi.", show_alert=True)
         return
-    uid, uname, fname, pts, banned = summary
+    uid, uname, fname, pts, banned, streak = summary
     label = fmt_user_with_username(uid, uname, fname)
     await callback.answer()
     if callback.message:
         await callback.message.edit_text(
             f"Kullanici: {label}\n"
-            f"Puan: {fmt_pts(pts)} | Durum: {'Yasakli' if banned else 'Aktif'}\n"
+            f"Puan: {fmt_pts(pts)} | Seri: {streak} gun | Durum: {'Yasakli' if banned else 'Aktif'}\n"
             "Yapmak istedigin islemi sec:",
             reply_markup=build_user_manage_keyboard(uid, banned),
         )
@@ -2576,14 +3157,8 @@ async def cb_user_manage(callback: CallbackQuery, bot: Bot) -> None:
     chat_id = callback.message.chat.id if callback.message else ADMIN_ID
 
     if action == "dm":
-        pending_admin_dm_user[ADMIN_ID] = target_uid
-        pending_admin_reply_ticket.pop(ADMIN_ID, None)
-        pending_admin_broadcast.discard(ADMIN_ID)
         await callback.answer()
-        await bot.send_message(
-            chat_id=chat_id,
-            text=f"Kullanici ID:{target_uid} icin bot uzerinden gonderilecek mesaj metnini yaz:",
-        )
+        await _start_admin_dm_session(bot, chat_id, target_uid)
         return
 
     if action == "ban":
@@ -2614,10 +3189,10 @@ async def cb_user_manage(callback: CallbackQuery, bot: Bot) -> None:
 
     summary = await run_db(get_user_summary, target_uid)
     if summary and callback.message:
-        uid, uname, fname, pts, banned = summary
+        uid, uname, fname, pts, banned, streak = summary
         await callback.message.edit_text(
             f"Kullanici: {fmt_user_with_username(uid, uname, fname)}\n"
-            f"Puan: {fmt_pts(pts)} | Durum: {'Yasakli' if banned else 'Aktif'}\n"
+            f"Puan: {fmt_pts(pts)} | Seri: {streak} gun | Durum: {'Yasakli' if banned else 'Aktif'}\n"
             "Yapmak istedigin islemi sec:",
             reply_markup=build_user_manage_keyboard(uid, banned),
         )
@@ -2645,6 +3220,22 @@ async def cb_user_menu(callback: CallbackQuery, bot: Bot) -> None:
     if choice == "daily":
         _, _, status_msg = await run_db(claim_daily_reward, user_id)
         await callback.answer(status_msg, show_alert=True)
+    elif choice == "box":
+        await callback.answer("Kutu aciliyor...")
+        await _run_mystery_box(
+            bot=bot,
+            chat_id=chat_id,
+            user_id=user_id,
+            username=callback.from_user.username,
+            full_name=callback.from_user.full_name,
+        )
+    elif choice == "topic":
+        await callback.answer()
+        await bot.send_message(
+            chat_id=chat_id,
+            text="Havuzda gormek istedigin konuyu sec:",
+            reply_markup=build_topic_request_keyboard(),
+        )
     elif choice == "share":
         await callback.answer()
         share_text = (
@@ -2655,7 +3246,9 @@ async def cb_user_menu(callback: CallbackQuery, bot: Bot) -> None:
         await bot.send_message(chat_id=chat_id, text=share_text, reply_markup=build_share_keyboard())
     elif choice == "profile":
         await callback.answer()
-        pts = await run_db(get_user_points, user_id)
+        summary = await run_db(get_user_summary, user_id)
+        pts = summary[3] if summary else 0.0
+        streak = summary[5] if summary else 0
         rank, total_users = await run_db(get_user_rank, user_id)
         pending_cnt, approved_cnt, rejected_cnt = await run_db(get_user_submission_counts, user_id)
         rank_str = f"#{rank}/{total_users}" if rank else "-"
@@ -2664,6 +3257,7 @@ async def cb_user_menu(callback: CallbackQuery, bot: Bot) -> None:
             text=(
                 f"Profil Ozeti ({callback.from_user.full_name}):\n"
                 f"- Puan: {fmt_pts(pts)}\n"
+                f"- Gunluk Seri: {streak} gun\n"
                 f"- Siralama: {rank_str}\n"
                 f"- Onaylanan: {approved_cnt} | Bekleyen: {pending_cnt} | Reddedilen: {rejected_cnt}"
             ),
@@ -2717,7 +3311,8 @@ async def cb_user_menu(callback: CallbackQuery, bot: Bot) -> None:
                 f"- Onaylanan video: +{fmt_pts(VIDEO_REWARD_POINTS)} puan\n"
                 f"- /fotograf cekim ucreti: -{fmt_pts(PHOTO_COST_POINTS)} puan\n"
                 f"- /video cekim ucreti: -{fmt_pts(VIDEO_COST_POINTS)} puan\n"
-                f"- Gunluk odul (/gunluk): +{fmt_pts(DAILY_REWARD_POINTS)} puan (24 saatte 1)\n"
+                f"- Sans kutusu (/kutu): -{fmt_pts(BOX_COST_POINTS)} puan\n"
+                f"- Gunluk odul (/gunluk): +{fmt_pts(DAILY_REWARD_POINTS)} puan + seri bonusu (24 saatte 1)\n"
                 f"- Grup paylasimi (/paylas): +{fmt_pts(SHARE_REWARD_POINTS)} puan (24 saatte 1)\n"
                 f"- Galeri hedefi: {goal} onayli fotograf\n"
                 "- Kuralsiz/spam icerik reddedilir ve kullanici engellenebilir."
@@ -2732,6 +3327,154 @@ async def cb_user_menu(callback: CallbackQuery, bot: Bot) -> None:
         )
     else:
         await callback.answer("Gecersiz secim.", show_alert=True)
+
+
+@router.message(Command("seri"))
+async def cmd_streak_info(message: Message) -> None:
+    if not message.from_user:
+        return
+    await run_db(upsert_user, message.from_user.id, message.from_user.username, message.from_user.full_name)
+    summary = await run_db(get_user_summary, message.from_user.id)
+    streak = summary[5] if summary else 0
+    await message.answer(
+        f"Gunluk Seri Durumun: {streak} gun\n"
+        "- 3+ gun seri: Gunluk odulde +0.5 ekstra puan\n"
+        "- 7+ gun seri: Gunluk odulde +2 ekstra puan\n"
+        "48 saat icinde /gunluk almazsan seri 1'e doner.",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="Gunluk Odulu Al", callback_data="umenu:daily")]]
+        ),
+    )
+
+
+@router.message(Command("kutu"))
+async def cmd_mystery_box(message: Message, bot: Bot) -> None:
+    if not message.from_user:
+        return
+    await _run_mystery_box(
+        bot=bot,
+        chat_id=message.chat.id,
+        user_id=message.from_user.id,
+        username=message.from_user.username,
+        full_name=message.from_user.full_name,
+    )
+
+
+@router.message(Command("istek"))
+async def cmd_topic_request(message: Message) -> None:
+    if not message.from_user:
+        return
+    if await run_db(is_user_banned, message.from_user.id):
+        await message.answer("Hesabin bot kullanimina kapatilmistir.")
+        return
+    await run_db(upsert_user, message.from_user.id, message.from_user.username, message.from_user.full_name)
+    await message.answer("Havuz icin konu/etiket istegi sec:", reply_markup=build_topic_request_keyboard())
+
+
+@router.callback_query(F.data.startswith("treq:"))
+async def cb_topic_request(callback: CallbackQuery, bot: Bot) -> None:
+    if not callback.from_user:
+        return
+    uid = callback.from_user.id
+    if await run_db(is_user_banned, uid):
+        await callback.answer("Hesabin bot kullanimina kapatilmistir.", show_alert=True)
+        return
+    key = (callback.data or "").split(":", 1)[1] if ":" in (callback.data or "") else ""
+    if key == "custom":
+        pending_user_custom_topic.add(uid)
+        await callback.answer()
+        if callback.message:
+            await callback.message.answer(
+                "Havuzda gormek istedigin konuyu yaz:",
+                reply_markup=InlineKeyboardMarkup(
+                    inline_keyboard=[[InlineKeyboardButton(text="Iptal", callback_data="cancel_pending")]]
+                ),
+            )
+        return
+    topic_label = REQUEST_TOPICS.get(key)
+    if not topic_label:
+        await callback.answer("Gecersiz konu.", show_alert=True)
+        return
+    sender = fmt_user_with_username(uid, callback.from_user.username, callback.from_user.full_name)
+    await bot.send_message(chat_id=ADMIN_ID, text=f"Yeni Konu Istegi: [{topic_label}]\nKullanici: {sender}")
+    await callback.answer("Konu istegi admine iletildi.", show_alert=True)
+
+
+@router.message(Command("puanver"))
+async def cmd_transfer_points(message: Message, bot: Bot) -> None:
+    if not message.from_user:
+        return
+    sender_id = message.from_user.id
+    if await run_db(is_user_banned, sender_id):
+        await message.answer("Hesabin bot kullanimina kapatilmistir.")
+        return
+    await run_db(upsert_user, sender_id, message.from_user.username, message.from_user.full_name)
+
+    parts = (message.text or "").strip().split()
+    if len(parts) < 2:
+        recent = await run_db(get_recent_users, 6)
+        btns = [
+            [InlineKeyboardButton(text=fmt_telegram_name(u_id, u_name, f_name)[:48], callback_data=f"trpick:{u_id}")]
+            for u_id, u_name, f_name, _, is_b in recent
+            if u_id != sender_id and not is_b
+        ]
+        if not btns:
+            await message.answer("Kullanim: /puanver <id|@kullaniciadi> <puan>")
+            return
+        await message.answer("Puan gondermek istedigin kisiyi sec:", reply_markup=InlineKeyboardMarkup(inline_keyboard=btns))
+        return
+
+    target = await run_db(resolve_user_by_query, parts[1])
+    if not target:
+        await message.answer("Hedef kullanici bulunamadi.")
+        return
+    target_uid = target[0]
+    if len(parts) < 3 or _parse_float(parts[2]) is None:
+        pending_user_transfer_target[sender_id] = target_uid
+        await message.answer(
+            f"Hedef: {fmt_user_with_username(target[0], target[1], target[2])}\n"
+            f"Gondermek istedigin puan miktarini yaz (komisyon: {fmt_pts(TRANSFER_FEE_POINTS)} puan):",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="Iptal", callback_data="cancel_pending")]]
+            ),
+        )
+        return
+
+    amount = _parse_float(parts[2])
+    if amount is None or amount <= 0:
+        await message.answer("Gecerli pozitif bir puan gir.")
+        return
+    ok, msg = await run_db(transfer_user_points, sender_id, target_uid, amount)
+    await message.answer(msg)
+    if ok:
+        try:
+            await bot.send_message(
+                chat_id=target_uid,
+                text=f"{fmt_telegram_name(sender_id, message.from_user.username, message.from_user.full_name)} sana {fmt_pts(amount)} puan gonderdi!",
+            )
+        except Exception:
+            pass
+
+
+@router.callback_query(F.data.startswith("trpick:"))
+async def cb_transfer_pick(callback: CallbackQuery) -> None:
+    if not callback.from_user:
+        return
+    uid = callback.from_user.id
+    parts = (callback.data or "").split(":")
+    if len(parts) != 2 or not parts[1].isdigit():
+        await callback.answer("Gecersiz secim.", show_alert=True)
+        return
+    target_uid = int(parts[1])
+    pending_user_transfer_target[uid] = target_uid
+    await callback.answer()
+    if callback.message:
+        await callback.message.answer(
+            f"ID:{target_uid} icin gondermek istedigin puan miktarini yaz (komisyon: {fmt_pts(TRANSFER_FEE_POINTS)} puan):",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="Iptal", callback_data="cancel_pending")]]
+            ),
+        )
 
 
 @router.message(Command("admindestek"))
@@ -2786,7 +3529,10 @@ async def cb_support_category(callback: CallbackQuery) -> None:
     await callback.answer()
     if callback.message:
         await callback.message.answer(
-            f"[{cat_label}] kategorisi secildi. Simdi mesajini yazip gonderebilirsin:"
+            f"[{cat_label}] kategorisi secildi. Simdi mesajini yazip gonderebilirsin:",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="Iptal", callback_data="cancel_pending")]]
+            ),
         )
 
 
@@ -2809,17 +3555,22 @@ async def cb_support_reply(callback: CallbackQuery, bot: Bot) -> None:
 
     pending_admin_reply_ticket[ADMIN_ID] = ticket_id
     pending_admin_dm_user.pop(ADMIN_ID, None)
+    pending_admin_gift_note_sub.pop(ADMIN_ID, None)
     pending_admin_broadcast.discard(ADMIN_ID)
+    pending_admin_goal_set.discard(ADMIN_ID)
     await callback.answer()
     chat_id = callback.message.chat.id if callback.message else ADMIN_ID
     await bot.send_message(
         chat_id=chat_id,
         text=f"Destek #{ticket_id} (Kullanici ID:{target_uid}) icin cevabini yazip gonder:",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="Iptal", callback_data="cancel_pending")]]
+        ),
     )
 
 
 @router.callback_query(F.data.startswith("supclose:"))
-async def cb_close_support_ticket(callback: CallbackQuery) -> None:
+async def cb_close_support_ticket(callback: CallbackQuery, bot: Bot) -> None:
     if not callback.from_user or callback.from_user.id != ADMIN_ID:
         await callback.answer("Bu islem sadece admin icindir.", show_alert=True)
         return
@@ -2830,10 +3581,17 @@ async def cb_close_support_ticket(callback: CallbackQuery) -> None:
         return
 
     ticket_id = int(parts[1])
+    target_uid = await run_db(get_support_ticket_user_id, ticket_id)
     ok, msg = await run_db(close_support_ticket, ticket_id)
     if not ok:
         await callback.answer(msg, show_alert=True)
         return
+
+    if target_uid:
+        try:
+            await bot.send_message(chat_id=target_uid, text=f"Destek talebin #{ticket_id} yonetici tarafindan kapatildi.")
+        except Exception:
+            pass
 
     if callback.message:
         updated_text = ((callback.message.text or "") + "\n\nDurum: DESTEK BITIRILDI")[:4096]
@@ -3070,7 +3828,7 @@ async def cmd_gallery_history(message: Message) -> None:
 
     parts = (message.text or "").strip().split()
     recipient_filter: int | None = None
-    limit = DEFAULT_HISTORY_LIMIT
+    limit = 15
 
     if len(parts) >= 2:
         resolved = await run_db(resolve_user_by_query, parts[1])
@@ -3081,7 +3839,7 @@ async def cmd_gallery_history(message: Message) -> None:
             if len(parts) >= 3 and parts[2].isdigit():
                 limit = clamp_history_limit(int(parts[2]))
         else:
-            await message.answer("Kullanici bulunamadi. Ornek: /galerigecmis @kullaniciadi veya /galerigecmis 50")
+            await message.answer("Kullanici bulunamadi. Ornek: /galerigecmis @kullaniciadi veya /galerigecmis 15")
             return
 
     rows = await run_db(get_gallery_history_logs, limit=limit, recipient_user_id=recipient_filter)
@@ -3094,14 +3852,7 @@ async def cmd_gallery_history(message: Message) -> None:
         if recipient_filter is not None
         else f"Galeri Gonderim Gecmisi (Son {len(rows)}):"
     )
-    lines = [header]
-    for _, r_uid, r_user, r_name, sub_id, o_uid, o_user, o_name, sent_at in rows:
-        alici = fmt_user_with_username(int(r_uid), r_user, r_name)
-        gonderen = fmt_user_with_username(int(o_uid), o_user, o_name) if o_uid is not None else "-"
-        zaman = sent_at.strftime("%d.%m %H:%M") if hasattr(sent_at, "strftime") else str(sent_at)
-        lines.append(f"- [{zaman}] {alici} <- Galeri #{sub_id} (Atan: {gonderen})")
-
-    await _send_chunked_messages(bot=message.bot, chat_id=message.chat.id, lines=lines)
+    await _send_gallery_logs_visual(bot=message.bot, chat_id=message.chat.id, rows=rows, header=header)
 
 
 @router.message(Command("kisigecmis"))
@@ -3374,8 +4125,10 @@ async def cmd_gift_photo_to_all(message: Message, bot: Bot) -> None:
         return
 
     sub_id = int(parts[1])
-    custom_note = parts[2].strip() if len(parts) >= 3 and parts[2].strip() else None
-    await gift_photo_to_all_users(bot, message.chat.id, sub_id, custom_note)
+    if len(parts) >= 3 and parts[2].strip():
+        await gift_photo_to_all_users(bot, message.chat.id, sub_id, parts[2].strip())
+    else:
+        await _prompt_gift_message_step(bot, message.chat.id, sub_id)
 
 
 @router.message(Command("kurallar"))
@@ -3387,7 +4140,8 @@ async def cmd_rules(message: Message) -> None:
         f"- Onaylanan video: +{fmt_pts(VIDEO_REWARD_POINTS)} puan\n"
         f"- /fotograf cekim ucreti: -{fmt_pts(PHOTO_COST_POINTS)} puan\n"
         f"- /video cekim ucreti: -{fmt_pts(VIDEO_COST_POINTS)} puan\n"
-        f"- Gunluk odul (/gunluk): +{fmt_pts(DAILY_REWARD_POINTS)} puan (24 saatte 1)\n"
+        f"- Sans kutusu (/kutu): -{fmt_pts(BOX_COST_POINTS)} puan\n"
+        f"- Gunluk odul (/gunluk): +{fmt_pts(DAILY_REWARD_POINTS)} puan + seri bonusu (24 saatte 1)\n"
         f"- Grup paylasimi (/paylas): +{fmt_pts(SHARE_REWARD_POINTS)} puan (24 saatte 1)\n"
         f"- Galeri hedefi: {goal} onayli fotograf\n"
         "- Kuralsiz/spam icerik reddedilir ve kullanici engellenebilir."
@@ -3475,13 +4229,16 @@ async def cmd_profile(message: Message) -> None:
         message.from_user.username,
         message.from_user.full_name,
     )
-    pts = await run_db(get_user_points, message.from_user.id)
+    summary = await run_db(get_user_summary, message.from_user.id)
+    pts = summary[3] if summary else 0.0
+    streak = summary[5] if summary else 0
     rank, total_users = await run_db(get_user_rank, message.from_user.id)
     pending_cnt, approved_cnt, rejected_cnt = await run_db(get_user_submission_counts, message.from_user.id)
     rank_str = f"#{rank}/{total_users}" if rank else "-"
     await message.answer(
         f"Profil Ozeti ({message.from_user.full_name}):\n"
         f"- Puan: {fmt_pts(pts)}\n"
+        f"- Gunluk Seri: {streak} gun\n"
         f"- Siralama: {rank_str}\n"
         f"- Onaylanan: {approved_cnt} | Bekleyen: {pending_cnt} | Reddedilen: {rejected_cnt}",
         reply_markup=build_media_picker_keyboard(),
@@ -3623,7 +4380,10 @@ async def cb_delete_reason(callback: CallbackQuery, bot: Bot) -> None:
         await callback.answer()
         if callback.message:
             await callback.message.answer(
-                f"Gonderi #{sub_id} icin silme aciklamasini yazip gonderebilirsin:"
+                f"Gonderi #{sub_id} icin silme aciklamasini yazip gonderebilirsin:",
+                reply_markup=InlineKeyboardMarkup(
+                    inline_keyboard=[[InlineKeyboardButton(text="Iptal", callback_data="cancel_pending")]]
+                ),
             )
         return
 
@@ -3825,7 +4585,7 @@ async def cmd_photos(message: Message, bot: Bot) -> None:
                 inline_keyboard=[
                     [
                         InlineKeyboardButton(
-                            text="Tum Uyeleri Hediye Et",
+                            text="Tum Uyeleri Hediye Et (Mesaj Sor)",
                             callback_data=f"giftnow:{sub_id}",
                         )
                     ]
@@ -4166,6 +4926,21 @@ async def handle_pending_text_flows(message: Message, bot: Bot) -> None:
         return
 
     if user_id == ADMIN_ID:
+        if ADMIN_ID in pending_admin_gift_note_sub:
+            sub_id = pending_admin_gift_note_sub.pop(ADMIN_ID)
+            await gift_photo_to_all_users(bot, message.chat.id, sub_id, custom_note=text_val)
+            return
+
+        if ADMIN_ID in pending_admin_goal_set:
+            pending_admin_goal_set.discard(ADMIN_ID)
+            if not text_val.isdigit() or int(text_val) < 1:
+                await message.answer("Gecerli bir pozitif tam sayi gir.")
+                return
+            goal_val = int(text_val)
+            await run_db(set_gallery_goal, goal_val)
+            await message.answer(f"Galeri hedefi {goal_val} olarak guncellendi.")
+            return
+
         if ADMIN_ID in pending_admin_reply_ticket:
             ticket_id = pending_admin_reply_ticket.pop(ADMIN_ID)
             target_uid = await run_db(get_support_ticket_user_id, ticket_id)
@@ -4176,6 +4951,9 @@ async def handle_pending_text_flows(message: Message, bot: Bot) -> None:
                 await bot.send_message(
                     chat_id=target_uid,
                     text=f"Destek Talebi #{ticket_id} Yaniti:\n{text_val}",
+                    reply_markup=InlineKeyboardMarkup(
+                        inline_keyboard=[[InlineKeyboardButton(text="Admine Cevap Yaz", callback_data="ureply_admin")]]
+                    ),
                 )
                 await message.answer(f"Destek #{ticket_id} cevabi kullaniciya (ID:{target_uid}) gonderildi.")
             except Exception as exc:
@@ -4184,13 +4962,23 @@ async def handle_pending_text_flows(message: Message, bot: Bot) -> None:
             return
 
         if ADMIN_ID in pending_admin_dm_user:
-            target_uid = pending_admin_dm_user.pop(ADMIN_ID)
+            target_uid = pending_admin_dm_user[ADMIN_ID]
+            active_dm_chats.add(target_uid)
+            end_kb = InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="Sohbeti Bitir", callback_data=f"dmend:{target_uid}")]]
+            )
             try:
                 await bot.send_message(
                     chat_id=target_uid,
-                    text=f"Yoneticiden Mesaj:\n{text_val}",
+                    text=f"Yoneticiden Mesaj:\n{text_val}\n\n(Bu mesaja dogrudan yazarak cevap verebilirsin)",
+                    reply_markup=InlineKeyboardMarkup(
+                        inline_keyboard=[[InlineKeyboardButton(text="Admine Cevap Yaz", callback_data="ureply_admin")]]
+                    ),
                 )
-                await message.answer(f"Mesaj kullaniciya (ID:{target_uid}) gonderildi.")
+                await message.answer(
+                    f"Mesaj kullaniciya (ID:{target_uid}) gonderildi. Sohbet acik (yazmaya devam edebilirsin):",
+                    reply_markup=end_kb,
+                )
             except Exception as exc:
                 logger.warning("Direkt mesaj gonderilemedi (%s): %s", target_uid, exc)
                 await message.answer("Mesaj kullaniciya iletilemedi.")
@@ -4200,6 +4988,37 @@ async def handle_pending_text_flows(message: Message, bot: Bot) -> None:
             pending_admin_broadcast.discard(ADMIN_ID)
             await broadcast_text_to_all(bot, message.chat.id, text_val)
             return
+
+    if user_id in pending_user_transfer_target:
+        target_uid = pending_user_transfer_target.pop(user_id)
+        if await run_db(is_user_banned, user_id):
+            await message.answer("Hesabin bot kullanimina kapatilmistir.")
+            return
+        amt = _parse_float(text_val)
+        if amt is None or amt <= 0:
+            await message.answer("Gecerli pozitif bir puan sayisi gir.")
+            return
+        ok, msg = await run_db(transfer_user_points, user_id, target_uid, amt)
+        await message.answer(msg)
+        if ok:
+            try:
+                await bot.send_message(
+                    chat_id=target_uid,
+                    text=f"{fmt_telegram_name(user_id, message.from_user.username, message.from_user.full_name)} sana {fmt_pts(amt)} puan gonderdi!",
+                )
+            except Exception:
+                pass
+        return
+
+    if user_id in pending_user_custom_topic:
+        pending_user_custom_topic.discard(user_id)
+        if await run_db(is_user_banned, user_id):
+            await message.answer("Hesabin bot kullanimina kapatilmistir.")
+            return
+        sender = fmt_user_with_username(user_id, message.from_user.username, message.from_user.full_name)
+        await bot.send_message(chat_id=ADMIN_ID, text=f"Yeni Konu Istegi: {text_val}\nKullanici: {sender}")
+        await message.answer("Konu istegin admine iletildi.")
+        return
 
     if user_id in pending_custom_delete_sub:
         sub_id = pending_custom_delete_sub.pop(user_id)
@@ -4228,6 +5047,28 @@ async def handle_pending_text_flows(message: Message, bot: Bot) -> None:
             f"Destek/yorum talebin (#{ticket_id}) kaydedildi. "
             "Acik talepler her 2 saatte bir admine iletilmektedir."
         )
+        return
+
+    if user_id in active_dm_chats:
+        if await run_db(is_user_banned, user_id):
+            active_dm_chats.discard(user_id)
+            await message.answer("Hesabin bot kullanimina kapatilmistir.")
+            return
+        sender_label = fmt_user_with_username(user_id, message.from_user.username, message.from_user.full_name)
+        pending_admin_dm_user[ADMIN_ID] = user_id
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="Sohbeti Bitir", callback_data=f"dmend:{user_id}"),
+                ]
+            ]
+        )
+        await bot.send_message(
+            chat_id=ADMIN_ID,
+            text=f"Kullanicidan Cevap ({sender_label}):\n{text_val}\n\n(Yazdigin mesaj direkt bu kullaniciya gider)",
+            reply_markup=kb,
+        )
+        await message.answer("Mesajin yoneticiye iletildi.")
 
 
 @router.callback_query(F.data.startswith("approve:"))
