@@ -276,6 +276,47 @@ def reset_all_points() -> int:
             return cur.rowcount
 
 
+def get_bot_stats() -> dict:
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    COUNT(*),
+                    COUNT(*) FILTER (WHERE is_banned = TRUE),
+                    COALESCE(SUM(points), 0)
+                FROM users;
+                """
+            )
+            u_row = cur.fetchone() or (0, 0, 0.0)
+
+            cur.execute(
+                """
+                SELECT
+                    COUNT(*),
+                    COUNT(*) FILTER (WHERE status = 'pending'),
+                    COUNT(*) FILTER (WHERE status = 'approved'),
+                    COUNT(*) FILTER (WHERE status = 'rejected'),
+                    COUNT(*) FILTER (WHERE media_type = 'photo' AND status = 'approved'),
+                    COUNT(*) FILTER (WHERE media_type = 'video' AND status = 'approved')
+                FROM submissions;
+                """
+            )
+            s_row = cur.fetchone() or (0, 0, 0, 0, 0, 0)
+
+    return {
+        "total_users": int(u_row[0]),
+        "banned_users": int(u_row[1]),
+        "total_points": float(u_row[2]),
+        "total_subs": int(s_row[0]),
+        "pending_subs": int(s_row[1]),
+        "approved_subs": int(s_row[2]),
+        "rejected_subs": int(s_row[3]),
+        "approved_photos": int(s_row[4]),
+        "approved_videos": int(s_row[5]),
+    }
+
+
 def _claim_cooldown_reward(
     user_id: int,
     col_name: str,
@@ -756,6 +797,7 @@ async def cmd_help(message: Message) -> None:
     if message.from_user and message.from_user.id == ADMIN_ID:
         text += (
             "\n\nAdmin Komutlari:\n"
+            "/istatistik - Bot, kullanici ve gonderi istatistiklerini gosterir\n"
             "/onayla <gonderi_id> - Gonderiyi onaylar, kullaniciya puan ekler ve varsa hedef kanala paylasir\n"
             "/reddet <gonderi_id> - Gonderiyi reddeder ve kullaniciya bildirim gonderir\n"
             "/puanekle <kullanici_id> <puan> - Secilen kullaniciya manuel puan ekler\n"
@@ -770,6 +812,25 @@ async def cmd_help(message: Message) -> None:
             "/yasakkaldir <kullanici_id> - Kullanicinin engelini kaldirir"
         )
     await message.answer(text)
+
+
+@router.message(Command("istatistik"))
+async def cmd_stats(message: Message) -> None:
+    if not message.from_user or message.from_user.id != ADMIN_ID:
+        return
+    stats = get_bot_stats()
+    channel_id = get_target_channel_id()
+    goal = get_gallery_goal()
+    await message.answer(
+        "Bot Istatistikleri:\n"
+        f"- Toplam kullanici: {stats['total_users']} (Yasakli: {stats['banned_users']})\n"
+        f"- Toplam puan: {fmt_pts(stats['total_points'])}\n"
+        f"- Toplam gonderi: {stats['total_subs']}\n"
+        f"- Onaylanan: {stats['approved_subs']} (Foto: {stats['approved_photos']}, Video: {stats['approved_videos']})\n"
+        f"- Bekleyen: {stats['pending_subs']} | Reddedilen: {stats['rejected_subs']}\n"
+        f"- Galeri hedefi: {stats['approved_photos']}/{goal}\n"
+        f"- Hedef kanal: {channel_id or 'Ayarlanmamis'}"
+    )
 
 
 @router.message(Command("kurallar"))
