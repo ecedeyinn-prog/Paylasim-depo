@@ -558,6 +558,38 @@ def get_all_user_ids() -> list[int]:
             return [int(r[0]) for r in cur.fetchall()]
 
 
+def get_active_recipient_user_ids() -> list[int]:
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT user_id
+                FROM users
+                WHERE is_banned = FALSE
+                ORDER BY user_id ASC;
+                """
+            )
+            return [int(r[0]) for r in cur.fetchall()]
+
+
+def get_photo_submission_by_id(submission_id: int) -> tuple[int, str, str | None, str] | None:
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, file_id, caption, status
+                FROM submissions
+                WHERE id = %s
+                  AND media_type = 'photo';
+                """,
+                (submission_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return None
+            return int(row[0]), str(row[1]), row[2], str(row[3])
+
+
 def get_user_submission_counts(user_id: int) -> tuple[int, int, int]:
     with get_db_connection() as conn:
         with conn.cursor() as cur:
@@ -1320,6 +1352,7 @@ async def cmd_help(message: Message) -> None:
             "/kisigecmis <kullanici_adi|id> [adet] - Hangi gecmisi gormek istedigini secenekle sorar\n"
             "/kimatti <gonderi_id> - Gonderiyi ekleyen kisinin telegram adini ve kullanici adini gosterir\n"
             "/silincekresimler - Silinmek istenen fotograflari onay/red butonlariyla listeler\n"
+            "/hediye <gonderi_id> [hediye_notu] - Havuzdaki onayli fotoyu tum uyelere hediye eder\n"
             "/onayla <gonderi_id> - Gonderiyi onaylar, kullaniciya puan ekler ve varsa hedef kanala paylasir\n"
             "/topluonayla [adet|id1 id2 ...] - Birden fazla gonderiyi tek seferde onaylar (varsayilan 10)\n"
             "/reddet <gonderi_id> - Gonderiyi reddeder ve kullaniciya bildirim gonderir\n"
@@ -1713,6 +1746,70 @@ async def cmd_delete_requests_photos(message: Message, bot: Bot) -> None:
             await asyncio.sleep(0.25)
         except Exception as exc:
             logger.warning("Silme talebi #%s fotografi gonderilemedi: %s", req_id, exc)
+
+
+@router.message(Command("hediye"))
+async def cmd_gift_photo_to_all(message: Message, bot: Bot) -> None:
+    if not message.from_user or message.from_user.id != ADMIN_ID:
+        return
+
+    raw_text = (message.text or "").strip()
+    parts = raw_text.split(maxsplit=2)
+    if len(parts) < 2 or not parts[1].isdigit():
+        await message.answer("Kullanim: /hediye <gonderi_id> [hediye_notu]")
+        return
+
+    sub_id = int(parts[1])
+    custom_note = parts[2].strip() if len(parts) >= 3 and parts[2].strip() else None
+
+    photo_row = await run_db(get_photo_submission_by_id, sub_id)
+    if not photo_row:
+        await message.answer(f"#{sub_id} numarali bir fotograf kaydi bulunamadi.")
+        return
+
+    _, file_id, original_caption, status = photo_row
+    if status != "approved":
+        await message.answer(
+            f"Gonderi #{sub_id} onayli degil (mevcut durum: {status}). Once onaylaman gerekir."
+        )
+        return
+
+    user_ids = await run_db(get_active_recipient_user_ids)
+    if not user_ids:
+        await message.answer("Hediye gonderilecek aktif kullanici bulunamadi.")
+        return
+
+    caption_lines = [f"Hediye Galeri #{sub_id}"]
+    if custom_note:
+        caption_lines.append(custom_note)
+    elif original_caption:
+        caption_lines.append(original_caption)
+    gift_caption = "\n".join(caption_lines)[:1024]
+
+    await message.answer(f"Galeri #{sub_id} {len(user_ids)} uyeye hediye olarak gonderiliyor...")
+
+    sent_count = 0
+    failed_count = 0
+    for uid in user_ids:
+        try:
+            await bot.send_photo(
+                chat_id=uid,
+                photo=file_id,
+                caption=gift_caption,
+                protect_content=True,
+            )
+            await run_db(record_gallery_sent, recipient_user_id=uid, submission_id=sub_id)
+            sent_count += 1
+            await asyncio.sleep(0.08)
+        except Exception as exc:
+            failed_count += 1
+            logger.warning("Hediye #%s kullaniciya (%s) gonderilemedi: %s", sub_id, uid, exc)
+
+    await message.answer(
+        f"Hediye dagitimi tamamlandi (#{sub_id}).\n"
+        f"- Gonderilen: {sent_count}\n"
+        f"- Ulasamayan/Hata: {failed_count}"
+    )
 
 
 @router.message(Command("kurallar"))
