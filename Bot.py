@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import logging
 import os
+import re
 import threading
 
 from aiogram import Bot, Dispatcher, F, Router
@@ -511,6 +512,22 @@ def get_pending_submissions(limit: int = 20) -> list[tuple[int, int, str | None,
             ]
 
 
+def get_pending_submission_ids(limit: int = 10) -> list[int]:
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id
+                FROM submissions
+                WHERE status = 'pending'
+                ORDER BY id ASC
+                LIMIT %s;
+                """,
+                (limit,),
+            )
+            return [int(r[0]) for r in cur.fetchall()]
+
+
 def get_approved_photo_count() -> int:
     with get_db_connection() as conn:
         with conn.cursor() as cur:
@@ -672,6 +689,30 @@ def approve_submission_and_get_media(
             return True, target_user_id, media_type, file_id, caption, reward
 
 
+async def approve_single_submission(
+    bot: Bot,
+    submission_id: int,
+    notify_user: bool = True,
+) -> tuple[bool, float, bool]:
+    ok, target_user_id, media_type, file_id, caption, reward = approve_submission_and_get_media(
+        submission_id
+    )
+    if not ok:
+        return False, 0.0, False
+
+    shared = await publish_to_channel(bot, submission_id, media_type, file_id, caption)
+    reward_str = fmt_pts(reward)
+    if notify_user and target_user_id:
+        try:
+            await bot.send_message(
+                chat_id=target_user_id,
+                text=f"Gonderin #{submission_id} onaylandi ve +{reward_str} puan eklendi.",
+            )
+        except Exception as exc:
+            logger.warning("Kullaniciya onay bildirimi gonderilemedi: %s", exc)
+    return True, reward, shared
+
+
 def reject_submission(submission_id: int) -> tuple[bool, int | None]:
     with get_db_connection() as conn:
         with conn.cursor() as cur:
@@ -799,6 +840,7 @@ async def cmd_help(message: Message) -> None:
             "\n\nAdmin Komutlari:\n"
             "/istatistik - Bot, kullanici ve gonderi istatistiklerini gosterir\n"
             "/onayla <gonderi_id> - Gonderiyi onaylar, kullaniciya puan ekler ve varsa hedef kanala paylasir\n"
+            "/topluonayla [adet|id1 id2 ...] - Birden fazla gonderiyi tek seferde onaylar (varsayilan 10)\n"
             "/reddet <gonderi_id> - Gonderiyi reddeder ve kullaniciya bildirim gonderir\n"
             "/puanekle <kullanici_id> <puan> - Secilen kullaniciya manuel puan ekler\n"
             "/puansil <kullanici_id> <puan> - Secilen kullanicidan manuel puan duser\n"
@@ -1186,26 +1228,63 @@ async def cmd_approve_by_id(message: Message, bot: Bot) -> None:
         return
 
     submission_id = int(parts[1])
-    ok, target_user_id, media_type, file_id, caption, reward = approve_submission_and_get_media(
-        submission_id
-    )
+    ok, reward, shared = await approve_single_submission(bot, submission_id, notify_user=True)
     if not ok:
         await message.answer("Gonderi bulunamadi veya zaten islenmis.")
         return
 
-    shared = await publish_to_channel(bot, submission_id, media_type, file_id, caption)
-    reward_str = fmt_pts(reward)
-    if target_user_id:
-        try:
-            await bot.send_message(
-                chat_id=target_user_id,
-                text=f"Gonderin #{submission_id} onaylandi ve +{reward_str} puan eklendi.",
-            )
-        except Exception as exc:
-            logger.warning("Kullaniciya onay bildirimi gonderilemedi: %s", exc)
-
     extra = " ve kanala paylasildi." if shared else "."
-    await message.answer(f"Gonderi #{submission_id} (+{reward_str} puan) onaylandi{extra}")
+    await message.answer(f"Gonderi #{submission_id} (+{fmt_pts(reward)} puan) onaylandi{extra}")
+
+
+@router.message(Command("topluonayla"))
+async def cmd_bulk_approve(message: Message, bot: Bot) -> None:
+    if not message.from_user or message.from_user.id != ADMIN_ID:
+        return
+    raw_args = (message.text or "").strip().split(maxsplit=1)
+    arg_str = raw_args[1].strip() if len(raw_args) > 1 else ""
+
+    if not arg_str:
+        target_ids = get_pending_submission_ids(limit=10)
+    else:
+        tokens = re.findall(r"\d+", arg_str)
+        if not tokens:
+            await message.answer("Kullanim: /topluonayla [adet] veya /topluonayla <id1> <id2> ...")
+            return
+        if len(tokens) == 1 and " " not in arg_str and "," not in arg_str:
+            count = max(1, min(100, int(tokens[0])))
+            target_ids = get_pending_submission_ids(limit=count)
+        else:
+            seen_ids: set[int] = set()
+            target_ids = []
+            for tok in tokens:
+                val = int(tok)
+                if val not in seen_ids:
+                    seen_ids.add(val)
+                    target_ids.append(val)
+
+    if not target_ids:
+        await message.answer("Onaylanacak bekleyen gonderi bulunamadi.")
+        return
+
+    approved_count = 0
+    shared_count = 0
+    total_reward = 0.0
+    for sub_id in target_ids:
+        ok, reward, shared = await approve_single_submission(bot, sub_id, notify_user=True)
+        if ok:
+            approved_count += 1
+            total_reward += reward
+            if shared:
+                shared_count += 1
+        await asyncio.sleep(0.15)
+
+    await message.answer(
+        f"Toplu onay tamamlandi.\n"
+        f"- Onaylanan: {approved_count}/{len(target_ids)}\n"
+        f"- Toplam verilen puan: +{fmt_pts(total_reward)}\n"
+        f"- Kanala atilan: {shared_count}"
+    )
 
 
 @router.message(Command("reddet"))
