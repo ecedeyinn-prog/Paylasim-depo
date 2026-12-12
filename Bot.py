@@ -55,6 +55,7 @@ DAILY_COOLDOWN_HOURS = 24
 DEFAULT_GALLERY_GOAL = 500
 KEEP_ALIVE_INTERVAL_SECONDS = 600
 MAX_RANDOM_PHOTOS = 30
+TRIBUTE_MAX_REROLLS = 3
 VIP_REWARD_CHOICES: tuple[int, ...] = (1, 2, 3, 4, 5)
 
 RARE_BUTTON_DESCRIPTION = (
@@ -101,6 +102,7 @@ pending_gallery_hist_count_admin: set[int] = set()
 pending_rand_interval_admin: set[int] = set()
 pending_rand_count_admin: set[int] = set()
 pending_user_upload_mode: dict[int, str] = {}
+pending_tribute_delivery: dict[int, tuple[int, int, int]] = {}
 
 pending_quest_target_lookup: set[int] = set()
 pending_quest_draft: dict[int, dict] = {}
@@ -121,6 +123,7 @@ def clear_pending_for_user(uid: int) -> None:
     pending_number_pick_user.discard(uid)
     pending_arouse_media_user.discard(uid)
     pending_user_upload_mode.pop(uid, None)
+    pending_tribute_delivery.pop(uid, None)
     pending_highlow_game.pop(uid, None)
     pending_reflex_game.pop(uid, None)
     if uid == ADMIN_ID:
@@ -159,6 +162,15 @@ async def safe_delete_message(msg: Message | None) -> None:
         return
     try:
         await msg.delete()
+    except Exception:
+        pass
+
+
+async def safe_delete_by_id(bot: Bot, chat_id: int, message_id: int | None) -> None:
+    if not message_id:
+        return
+    try:
+        await bot.delete_message(chat_id=chat_id, message_id=message_id)
     except Exception:
         pass
 
@@ -265,6 +277,7 @@ def init_db() -> None:
                     is_vip BOOLEAN NOT NULL DEFAULT FALSE,
                     is_tribute BOOLEAN NOT NULL DEFAULT FALSE,
                     is_commentator BOOLEAN NOT NULL DEFAULT FALSE,
+                    tribute_rerolls_left INTEGER NOT NULL DEFAULT 3,
                     streak_count INTEGER NOT NULL DEFAULT 0,
                     daily_plays INTEGER NOT NULL DEFAULT 0,
                     weekly_plays INTEGER NOT NULL DEFAULT 0,
@@ -279,6 +292,7 @@ def init_db() -> None:
             cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_vip BOOLEAN NOT NULL DEFAULT FALSE;")
             cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_tribute BOOLEAN NOT NULL DEFAULT FALSE;")
             cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_commentator BOOLEAN NOT NULL DEFAULT FALSE;")
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS tribute_rerolls_left INTEGER NOT NULL DEFAULT 3;")
             cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS streak_count INTEGER NOT NULL DEFAULT 0;")
             cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS daily_plays INTEGER NOT NULL DEFAULT 0;")
             cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS weekly_plays INTEGER NOT NULL DEFAULT 0;")
@@ -461,13 +475,17 @@ def set_user_role_flag(user_id: int, role: str, enabled: bool) -> None:
         with conn.cursor() as cur:
             cur.execute(
                 f"""
-                INSERT INTO users (user_id, points, {col})
-                VALUES (%s, 0, %s)
+                INSERT INTO users (user_id, points, {col}, tribute_rerolls_left)
+                VALUES (%s, 0, %s, %s)
                 ON CONFLICT (user_id) DO UPDATE
                 SET {col} = EXCLUDED.{col},
+                    tribute_rerolls_left = CASE
+                        WHEN EXCLUDED.{col} = TRUE AND users.tribute_rerolls_left <= 0 THEN %s
+                        ELSE users.tribute_rerolls_left
+                    END,
                     updated_at = NOW();
                 """,
-                (user_id, enabled),
+                (user_id, enabled, TRIBUTE_MAX_REROLLS, TRIBUTE_MAX_REROLLS),
             )
 
 
@@ -490,6 +508,122 @@ def has_role_access(user_id: int, role: str) -> bool:
             cur.execute(f"SELECT {col} FROM users WHERE user_id = %s;", (user_id,))
             row = cur.fetchone()
             return bool(row[0]) if row else False
+
+
+def get_or_init_tribute_rerolls(user_id: int) -> int:
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT tribute_rerolls_left FROM users WHERE user_id = %s;", (user_id,))
+            row = cur.fetchone()
+            if not row:
+                cur.execute(
+                    """
+                    INSERT INTO users (user_id, points, tribute_rerolls_left)
+                    VALUES (%s, 0, %s)
+                    ON CONFLICT (user_id) DO UPDATE
+                    SET tribute_rerolls_left = %s, updated_at = NOW()
+                    RETURNING tribute_rerolls_left;
+                    """,
+                    (user_id, TRIBUTE_MAX_REROLLS, TRIBUTE_MAX_REROLLS),
+                )
+                return int(cur.fetchone()[0])
+            left = int(row[0] or 0)
+            if left <= 0:
+                cur.execute(
+                    "UPDATE users SET tribute_rerolls_left = %s, updated_at = NOW() WHERE user_id = %s RETURNING tribute_rerolls_left;",
+                    (TRIBUTE_MAX_REROLLS, user_id),
+                )
+                return int(cur.fetchone()[0])
+            return left
+
+
+def consume_tribute_reroll(user_id: int) -> tuple[bool, int]:
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE users
+                SET tribute_rerolls_left = tribute_rerolls_left - 1, updated_at = NOW()
+                WHERE user_id = %s AND tribute_rerolls_left > 0
+                RETURNING tribute_rerolls_left;
+                """,
+                (user_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return False, 0
+            return True, int(row[0])
+
+
+def grant_tribute_rerolls_after_completion(user_id: int) -> int:
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO users (user_id, points, tribute_rerolls_left)
+                VALUES (%s, 0, %s)
+                ON CONFLICT (user_id) DO UPDATE
+                SET tribute_rerolls_left = %s, updated_at = NOW()
+                RETURNING tribute_rerolls_left;
+                """,
+                (user_id, TRIBUTE_MAX_REROLLS, TRIBUTE_MAX_REROLLS),
+            )
+            return int(cur.fetchone()[0])
+
+
+def get_random_tribute_pool_media(exclude_sub_id: int | None = None) -> tuple[int, int, str, str, str | None] | None:
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            if exclude_sub_id is not None:
+                cur.execute(
+                    """
+                    SELECT id, user_id, media_type, file_id, caption
+                    FROM submissions
+                    WHERE status = 'approved'
+                      AND is_tribute_pool = TRUE
+                      AND media_type IN ('photo', 'video')
+                      AND id <> %s
+                    ORDER BY RANDOM()
+                    LIMIT 1;
+                    """,
+                    (exclude_sub_id,),
+                )
+                row = cur.fetchone()
+                if row:
+                    return int(row[0]), int(row[1]), str(row[2]), str(row[3]), row[4]
+
+            cur.execute(
+                """
+                SELECT id, user_id, media_type, file_id, caption
+                FROM submissions
+                WHERE status = 'approved'
+                  AND is_tribute_pool = TRUE
+                  AND media_type IN ('photo', 'video')
+                ORDER BY RANDOM()
+                LIMIT 1;
+                """
+            )
+            row = cur.fetchone()
+            if not row:
+                return None
+            return int(row[0]), int(row[1]), str(row[2]), str(row[3]), row[4]
+
+
+def get_tribute_pool_source_by_id(sub_id: int) -> tuple[int, int, str, str, str | None] | None:
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, user_id, media_type, file_id, caption
+                FROM submissions
+                WHERE id = %s AND is_tribute_pool = TRUE;
+                """,
+                (sub_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return None
+            return int(row[0]), int(row[1]), str(row[2]), str(row[3]), row[4]
 
 
 def assign_user_quest(user_id: int, title: str, reward_points: float = 1.0) -> int:
@@ -1311,12 +1445,13 @@ def get_recent_users(limit: int = 8) -> list[tuple[int, str | None, str | None, 
             return [(int(r[0]), r[1], r[2], float(r[3]), bool(r[4]), bool(r[5])) for r in cur.fetchall()]
 
 
-def get_user_summary(user_id: int) -> tuple[int, str | None, str | None, float, bool, int, bool, bool, bool] | None:
+def get_user_summary(user_id: int) -> tuple[int, str | None, str | None, float, bool, int, bool, bool, bool, int] | None:
     with get_db_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT user_id, username, full_name, points, is_banned, streak_count, is_vip, is_tribute, is_commentator
+                SELECT user_id, username, full_name, points, is_banned, streak_count,
+                       is_vip, is_tribute, is_commentator, tribute_rerolls_left
                 FROM users WHERE user_id = %s;
                 """,
                 (user_id,),
@@ -1334,6 +1469,7 @@ def get_user_summary(user_id: int) -> tuple[int, str | None, str | None, float, 
                 bool(row[6]),
                 bool(row[7]),
                 bool(row[8]),
+                int(row[9] or 0),
             )
 
 
@@ -1892,6 +2028,25 @@ def build_won_media_keyboard(submission_id: int) -> InlineKeyboardMarkup:
     )
 
 
+def build_tribute_choice_keyboard(sub_id: int, rerolls_left: int, accepted: bool = False, source_msg_id: int = 0) -> InlineKeyboardMarkup:
+    if accepted:
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="Tributeyi Gonder", callback_data=f"tribute:send_done:{sub_id}:{source_msg_id}")],
+                [InlineKeyboardButton(text="Geri", callback_data="menu:main")],
+            ]
+        )
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="Kabul Et", callback_data=f"tribute:accept:{sub_id}"),
+                InlineKeyboardButton(text=f"Baska Sec ({rerolls_left})", callback_data=f"tribute:reroll:{sub_id}"),
+            ],
+            [InlineKeyboardButton(text="Geri", callback_data="menu:main")],
+        ]
+    )
+
+
 # --- MENULER (TAM BUTONLU) ---
 def build_user_main_menu_keyboard(
     is_admin: bool = False,
@@ -1910,7 +2065,7 @@ def build_user_main_menu_keyboard(
     ]
     role_row: list[InlineKeyboardButton] = []
     if can_tribute or is_admin:
-        role_row.append(InlineKeyboardButton(text="Tribute Havuzu", callback_data="pool:tribute"))
+        role_row.append(InlineKeyboardButton(text="Tribute Yap", callback_data="tribute:start"))
     if can_commentator or is_admin:
         role_row.append(InlineKeyboardButton(text="Yorumcu Havuzu", callback_data="pool:commentator"))
     if role_row:
@@ -1929,7 +2084,7 @@ def build_send_media_menu_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="VIP Medya Gonder", callback_data="upload_mode:vip"),
         ],
         [
-            InlineKeyboardButton(text="Tribute Gonder", callback_data="upload_mode:tribute"),
+            InlineKeyboardButton(text="Tribute Yaptir", callback_data="upload_mode:tribute"),
             InlineKeyboardButton(text="Yorumcu Medya Gonder", callback_data="upload_mode:commentator"),
         ],
     ]
@@ -2222,6 +2377,52 @@ async def _render_main_menu(bot: Bot, chat_id: int, user_id: int, full_name: str
     await bot.send_message(chat_id=chat_id, text=txt, parse_mode="HTML", reply_markup=kb)
 
 
+# --- TRIBUTE YAP AKISI ---
+async def _send_random_tribute_candidate(
+    bot: Bot,
+    chat_id: int,
+    tributer_uid: int,
+    rerolls_left: int,
+    exclude_sub_id: int | None = None,
+) -> bool:
+    item = await run_db(get_random_tribute_pool_media, exclude_sub_id=exclude_sub_id)
+    if not item:
+        await bot.send_message(
+            chat_id=chat_id,
+            text="Tribute havuzunda onaylanmis medya bulunmuyor.",
+            reply_markup=with_back([], "menu:main"),
+        )
+        return False
+
+    sub_id, owner_uid, m_type, file_id, caption = item
+    cap_html = (
+        f"<b>Tribute Adayi #{sub_id}</b>\n"
+        f"Kalan Baska Sec Hakki: <b>{rerolls_left}</b>"
+        + (f"\n{html.escape(caption)}" if caption else "")
+    )
+    kb = build_tribute_choice_keyboard(sub_id=sub_id, rerolls_left=rerolls_left, accepted=False)
+    if m_type == "video":
+        await bot.send_video(
+            chat_id=chat_id,
+            video=file_id,
+            caption=cap_html[:1024],
+            parse_mode="HTML",
+            protect_content=True,
+            reply_markup=kb,
+            request_timeout=180,
+        )
+    else:
+        await bot.send_photo(
+            chat_id=chat_id,
+            photo=file_id,
+            caption=cap_html[:1024],
+            parse_mode="HTML",
+            protect_content=True,
+            reply_markup=kb,
+        )
+    return True
+
+
 # --- ARKA PLAN RANDOM DAGITIM WORKER ---
 async def random_broadcast_worker(bot: Bot) -> None:
     while True:
@@ -2458,7 +2659,7 @@ async def _start_arouse_game_flow(bot: Bot, chat_id: int, user_id: int) -> None:
     )
 
 
-# --- NADIR (SADECE VIP), TRIBUTE & YORUMCU HAVUZLARI ---
+# --- NADIR (SADECE VIP) & YORUMCU HAVUZU ---
 async def _deliver_role_pool_photos(bot: Bot, chat_id: int, pool_type: str, limit: int = 10) -> None:
     rows = await run_db(get_pool_photos, pool_type, limit)
     if not rows:
@@ -2953,12 +3154,63 @@ async def handle_all_callbacks(callback: CallbackQuery, bot: Bot) -> None:
         await _render_main_menu(bot, chat_id, uid, callback.from_user.full_name, edit_msg=msg)
         return
 
-    if data == "pool:tribute":
+    if data == "tribute:start":
         if not await run_db(has_role_access, uid, "tribute"):
-            await callback.answer("Tribute Havuzu yetkin bulunmuyor.", show_alert=True)
+            await callback.answer("Tribute Yap yetkin bulunmuyor.", show_alert=True)
             return
-        await callback.answer("Tribute havuzu yukleniyor...")
-        await _deliver_role_pool_photos(bot, chat_id, "tribute", limit=10)
+        clear_pending_for_user(uid)
+        rerolls_left = await run_db(get_or_init_tribute_rerolls, uid)
+        await callback.answer()
+        await _send_random_tribute_candidate(bot, chat_id, uid, rerolls_left=rerolls_left)
+        return
+
+    if data.startswith("tribute:accept:"):
+        sub_id = int(data.split(":")[2])
+        src_msg_id = msg.message_id if msg else 0
+        rerolls_left = await run_db(get_or_init_tribute_rerolls, uid)
+        if msg:
+            try:
+                await msg.edit_reply_markup(
+                    reply_markup=build_tribute_choice_keyboard(
+                        sub_id=sub_id,
+                        rerolls_left=rerolls_left,
+                        accepted=True,
+                        source_msg_id=src_msg_id,
+                    )
+                )
+            except Exception:
+                pass
+        await callback.answer("Kabul edildi. Tributeyi Gonder butonuna basip medyani gonderebilirsin.")
+        return
+
+    if data.startswith("tribute:reroll:"):
+        sub_id = int(data.split(":")[2])
+        ok, rem_left = await run_db(consume_tribute_reroll, uid)
+        if not ok:
+            await callback.answer("Baska sec hakkin kalmadi (en fazla 3).", show_alert=True)
+            return
+        await safe_delete_message(msg)
+        await callback.answer(f"Yeni medya getiriliyor. Kalan hak: {rem_left}")
+        await _send_random_tribute_candidate(bot, chat_id, uid, rerolls_left=rem_left, exclude_sub_id=sub_id)
+        return
+
+    if data.startswith("tribute:send_done:"):
+        parts = data.split(":")
+        sub_id = int(parts[2])
+        src_msg_id = int(parts[3]) if len(parts) >= 4 and parts[3].isdigit() else (msg.message_id if msg else 0)
+        src_item = await run_db(get_tribute_pool_source_by_id, sub_id)
+        if not src_item:
+            await callback.answer("Kaynak medya bulunamadi.", show_alert=True)
+            return
+        _, owner_uid, _, _, _ = src_item
+        clear_pending_for_user(uid)
+        pending_tribute_delivery[uid] = (sub_id, owner_uid, src_msg_id)
+        await callback.answer()
+        await bot.send_message(
+            chat_id=chat_id,
+            text="Simdi hazirladigin tribute fotograf veya videoyu gonder:",
+            reply_markup=with_back([], "menu:main"),
+        )
         return
 
     if data == "pool:commentator":
@@ -2977,7 +3229,7 @@ async def handle_all_callbacks(callback: CallbackQuery, bot: Bot) -> None:
             "• <b>Medya Gonder Puan Kazan</b>: Standart onayli havuz icin fotograf/video gonder.\n"
             "• <b>VIP Medya Gonder</b>: En iyi fotograf/videolarini gonder; admin 1-5 puan verirse "
             "VIP havuza alinir, reddedilirse normal onay menusune duser.\n"
-            "• <b>Tribute Gonder</b>: Tribute yetkisi ile Tribute Havuzu icin resim/video gonder.\n"
+            "• <b>Tribute Yaptir</b>: Tribute havuzu icin resim/video gonder; tributeciler buradan secip tribute yapar.\n"
             "• <b>Yorumcu Medya Gonder</b>: Yorumcu yetkisi ile Yorumcu Havuzu icin resim/video gonder."
         )
         if msg:
@@ -2986,9 +3238,6 @@ async def handle_all_callbacks(callback: CallbackQuery, bot: Bot) -> None:
 
     if data.startswith("upload_mode:"):
         mode = data.split(":")[1]
-        if mode == "tribute" and not await run_db(has_role_access, uid, "tribute"):
-            await callback.answer("Tribute Gonder yetkin bulunmuyor.", show_alert=True)
-            return
         if mode == "commentator" and not await run_db(has_role_access, uid, "commentator"):
             await callback.answer("Yorumcu Medya Gonder yetkin bulunmuyor.", show_alert=True)
             return
@@ -2999,7 +3248,7 @@ async def handle_all_callbacks(callback: CallbackQuery, bot: Bot) -> None:
             prompt = "<b>VIP Medya Gonder</b> secildi. En iyi fotograf veya videonu simdi gonder:"
         elif mode == "tribute":
             pending_user_upload_mode[uid] = "tribute"
-            prompt = "<b>Tribute Gonder</b> secildi. Tribute yaptiracagin resim veya videoyu simdi gonder:"
+            prompt = "<b>Tribute Yaptir</b> secildi. Tribute yaptiracagin resim veya videoyu simdi gonder:"
         elif mode == "commentator":
             pending_user_upload_mode[uid] = "commentator"
             prompt = "<b>Yorumcu Medya Gonder</b> secildi. Yorumcu havuzu icin resim veya videonu simdi gonder:"
@@ -3346,7 +3595,7 @@ async def handle_all_callbacks(callback: CallbackQuery, bot: Bot) -> None:
         pending_quest_title.add(ADMIN_ID)
         await callback.answer()
         if msg:
-            await msg.edit_text(f"Hedef: <code>{t_uid}</b> | Odul: +{fmt_pts(pts_val)}p\nGorev metnini yaz:", parse_mode="HTML", reply_markup=with_back([], "apanel:quest_menu"))
+            await msg.edit_text(f"Hedef: <code>{t_uid}</code> | Odul: +{fmt_pts(pts_val)}p\nGorev metnini yaz:", parse_mode="HTML", reply_markup=with_back([], "apanel:quest_menu"))
         return
 
     if data.startswith("qpts_custom:"):
@@ -3356,7 +3605,7 @@ async def handle_all_callbacks(callback: CallbackQuery, bot: Bot) -> None:
         pending_quest_custom_pts.add(ADMIN_ID)
         await callback.answer()
         if msg:
-            await msg.edit_text(f"Hedef: <code>{t_uid}</b>\nGorev puanini sayi olarak yaz (ornek: 2 veya 1.5):", parse_mode="HTML", reply_markup=with_back([], "apanel:quest_menu"))
+            await msg.edit_text(f"Hedef: <code>{t_uid}</code>\nGorev puanini sayi olarak yaz (ornek: 2 veya 1.5):", parse_mode="HTML", reply_markup=with_back([], "apanel:quest_menu"))
         return
 
     if data.startswith("qrev:"):
@@ -3544,7 +3793,7 @@ async def handle_all_callbacks(callback: CallbackQuery, bot: Bot) -> None:
         summary = await run_db(get_user_summary, target_uid)
         await callback.answer()
         if summary and msg:
-            u_id, u_un, u_fn, pts, banned, streak, is_vip, is_trib, is_comm = summary
+            u_id, u_un, u_fn, pts, banned, streak, is_vip, is_trib, is_comm, _ = summary
             txt = (
                 f"<b>Kullanici:</b> {fmt_copyable_user(u_id, u_un, u_fn)}\n"
                 f"Puan: {fmt_pts(pts)} | Seri: {streak}g\n"
@@ -3596,7 +3845,7 @@ async def handle_all_callbacks(callback: CallbackQuery, bot: Bot) -> None:
 
         summary = await run_db(get_user_summary, target_uid)
         if summary and msg:
-            u_id, u_un, u_fn, pts, banned, streak, is_vip, is_trib, is_comm = summary
+            u_id, u_un, u_fn, pts, banned, streak, is_vip, is_trib, is_comm, _ = summary
             txt = (
                 f"<b>Kullanici:</b> {fmt_copyable_user(u_id, u_un, u_fn)}\n"
                 f"Puan: {fmt_pts(pts)} | Seri: {streak}g\n"
@@ -3915,6 +4164,38 @@ async def handle_media(message: Message, bot: Bot) -> None:
     media_type = "photo" if message.photo else "video"
     file_id = message.photo[-1].file_id if message.photo else message.video.file_id
 
+    if uid in pending_tribute_delivery:
+        sub_id, owner_uid, src_msg_id = pending_tribute_delivery.pop(uid)
+        cap_to_owner = "Tributeniz hazir!" + (f"\n{html.escape(message.caption)}" if message.caption else "")
+        try:
+            if media_type == "video":
+                await bot.send_video(
+                    chat_id=owner_uid,
+                    video=file_id,
+                    caption=cap_to_owner[:1024],
+                    parse_mode="HTML",
+                    protect_content=True,
+                    request_timeout=180,
+                )
+            else:
+                await bot.send_photo(
+                    chat_id=owner_uid,
+                    photo=file_id,
+                    caption=cap_to_owner[:1024],
+                    parse_mode="HTML",
+                    protect_content=True,
+                )
+        except Exception as exc:
+            logger.warning("Tribute teslim hatasi (owner=%s): %s", owner_uid, exc)
+
+        await safe_delete_by_id(bot, message.chat.id, src_msg_id)
+        new_left = await run_db(grant_tribute_rerolls_after_completion, uid)
+        await message.answer(
+            f"Tribute #{sub_id} teslim edildi! Yeni {new_left} adet secim hakkin tanimlandi.",
+            reply_markup=with_back([], "menu:main"),
+        )
+        return
+
     if uid in pending_arouse_media_user:
         pending_arouse_media_user.discard(uid)
         g_id = await run_db(create_game_submission, uid, media_type, file_id, message.caption)
@@ -4021,7 +4302,7 @@ async def handle_text_flows(message: Message, bot: Bot) -> None:
             draft["reward"] = pts_val
             pending_quest_title.add(ADMIN_ID)
             await message.answer(
-                f"Hedef ID: <code>{draft['target_uid']}</b> | Odul: +{fmt_pts(pts_val)}p\nGorev metnini yaz:",
+                f"Hedef ID: <code>{draft['target_uid']}</code> | Odul: +{fmt_pts(pts_val)}p\nGorev metnini yaz:",
                 parse_mode="HTML",
                 reply_markup=with_back([], "apanel:quest_menu"),
             )
