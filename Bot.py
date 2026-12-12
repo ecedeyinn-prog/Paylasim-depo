@@ -35,6 +35,8 @@ if not DATABASE_URL:
 ADMIN_ID = int(ADMIN_ID_RAW)
 PHOTO_REWARD_POINTS = 0.5
 VIDEO_REWARD_POINTS = 1.0
+TRIBUTE_REWARD_POINTS = 1.0
+COMMENTATOR_REWARD_POINTS = 0.5
 SHARE_REWARD_POINTS = 2.0
 DAILY_REWARD_POINTS = 1.0
 PHOTO_COST_POINTS = 1.0
@@ -296,6 +298,20 @@ def init_db() -> None:
 
             cur.execute(
                 """
+                CREATE TABLE IF NOT EXISTS user_quests (
+                    id SERIAL PRIMARY KEY,
+                    user_id BIGINT NOT NULL REFERENCES users(user_id),
+                    title TEXT NOT NULL,
+                    reward_points DOUBLE PRECISION NOT NULL DEFAULT 1.0,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    completed_at TIMESTAMPTZ
+                );
+                """
+            )
+
+            cur.execute(
+                """
                 CREATE TABLE IF NOT EXISTS gallery_logs (
                     id SERIAL PRIMARY KEY,
                     recipient_user_id BIGINT NOT NULL,
@@ -454,6 +470,177 @@ def is_user_vip(user_id: int) -> bool:
             return bool(row[0]) if row else False
 
 
+def assign_user_quest(user_id: int, title: str, reward_points: float = 1.0) -> int:
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO users (user_id, points)
+                VALUES (%s, 0)
+                ON CONFLICT (user_id) DO NOTHING;
+                """,
+                (user_id,),
+            )
+            cur.execute(
+                """
+                INSERT INTO user_quests (user_id, title, reward_points, status)
+                VALUES (%s, %s, %s, 'active')
+                RETURNING id;
+                """,
+                (user_id, title.strip(), float(reward_points)),
+            )
+            return int(cur.fetchone()[0])
+
+
+def get_active_quests_for_user(user_id: int) -> list[tuple[int, str, float]]:
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, title, reward_points
+                FROM user_quests
+                WHERE user_id = %s AND status = 'active'
+                ORDER BY id ASC;
+                """,
+                (user_id,),
+            )
+            return [(int(r[0]), str(r[1]), float(r[2])) for r in cur.fetchall()]
+
+
+def mark_quest_pending_review(quest_id: int, user_id: int) -> tuple[bool, str | None, float]:
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE user_quests
+                SET status = 'review'
+                WHERE id = %s AND user_id = %s AND status = 'active'
+                RETURNING title, reward_points;
+                """,
+                (quest_id, user_id),
+            )
+            row = cur.fetchone()
+            if not row:
+                return False, None, 0.0
+            return True, str(row[0]), float(row[1])
+
+
+def resolve_user_quest(quest_id: int, approved: bool) -> tuple[bool, int | None, str | None, float]:
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT user_id, title, reward_points, status
+                FROM user_quests
+                WHERE id = %s;
+                """,
+                (quest_id,),
+            )
+            row = cur.fetchone()
+            if not row or row[3] not in ("active", "review"):
+                return False, None, None, 0.0
+            q_uid, q_title, q_pts = int(row[0]), str(row[1]), float(row[2])
+            if approved:
+                cur.execute(
+                    """
+                    UPDATE user_quests
+                    SET status = 'completed', completed_at = NOW()
+                    WHERE id = %s;
+                    """,
+                    (quest_id,),
+                )
+                cur.execute(
+                    "UPDATE users SET points = points + %s, updated_at = NOW() WHERE user_id = %s;",
+                    (q_pts, q_uid),
+                )
+                return True, q_uid, q_title, q_pts
+            cur.execute(
+                """
+                UPDATE user_quests
+                SET status = 'active'
+                WHERE id = %s;
+                """,
+                (quest_id,),
+            )
+            return True, q_uid, q_title, 0.0
+
+
+def create_tribute_pending_submission(user_id: int, media_type: str, file_id: str, caption: str | None) -> int:
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO submissions (user_id, media_type, file_id, caption, status, is_tribute_pool)
+                VALUES (%s, %s, %s, %s, 'pending', TRUE)
+                RETURNING id;
+                """,
+                (user_id, media_type, file_id, caption),
+            )
+            return int(cur.fetchone()[0])
+
+
+def create_commentator_pending_submission(user_id: int, media_type: str, file_id: str, caption: str | None) -> int:
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO submissions (user_id, media_type, file_id, caption, status, is_commentator_pool)
+                VALUES (%s, %s, %s, %s, 'pending', TRUE)
+                RETURNING id;
+                """,
+                (user_id, media_type, file_id, caption),
+            )
+            return int(cur.fetchone()[0])
+
+
+def approve_to_tribute_pool(submission_id: int, reward: float = TRIBUTE_REWARD_POINTS) -> tuple[bool, int | None]:
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE submissions
+                SET status = 'approved', is_tribute_pool = TRUE, is_vip_pool = FALSE
+                WHERE id = %s AND status = 'pending'
+                RETURNING user_id;
+                """,
+                (submission_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return False, None
+            t_uid = int(row[0])
+            if reward > 0:
+                cur.execute(
+                    "UPDATE users SET points = points + %s, updated_at = NOW() WHERE user_id = %s;",
+                    (float(reward), t_uid),
+                )
+            return True, t_uid
+
+
+def approve_to_commentator_pool(submission_id: int, reward: float = COMMENTATOR_REWARD_POINTS) -> tuple[bool, int | None]:
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE submissions
+                SET status = 'approved', is_commentator_pool = TRUE, is_vip_pool = FALSE
+                WHERE id = %s AND status = 'pending'
+                RETURNING user_id;
+                """,
+                (submission_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return False, None
+            c_uid = int(row[0])
+            if reward > 0:
+                cur.execute(
+                    "UPDATE users SET points = points + %s, updated_at = NOW() WHERE user_id = %s;",
+                    (float(reward), c_uid),
+                )
+            return True, c_uid
+
+
 def create_vip_pending_submission(user_id: int, media_type: str, file_id: str, caption: str | None) -> int:
     with get_db_connection() as conn:
         with conn.cursor() as cur:
@@ -539,10 +726,42 @@ def mark_submission_commentator_pool(submission_id: int) -> None:
             )
 
 
+def get_vip_pool_photos(limit: int = 20) -> list[tuple]:
+    safe_lim = max(1, min(50, int(limit)))
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT s.id, s.file_id, s.caption, s.status, s.user_id, u.username, u.full_name, s.created_at
+                FROM submissions s
+                LEFT JOIN users u ON u.user_id = s.user_id
+                WHERE s.media_type = 'photo' AND s.status = 'approved' AND s.is_vip_pool = TRUE
+                ORDER BY s.id DESC
+                LIMIT %s;
+                """,
+                (safe_lim,),
+            )
+            return cur.fetchall()
+
+
 def get_pool_photos(pool_type: str, limit: int = 20) -> list[tuple]:
     safe_lim = max(1, min(50, int(limit)))
     with get_db_connection() as conn:
         with conn.cursor() as cur:
+            if pool_type == "vip":
+                cur.execute(
+                    """
+                    SELECT s.id, s.file_id, s.caption, s.status, s.user_id, u.username, u.full_name, s.created_at
+                    FROM submissions s
+                    LEFT JOIN users u ON u.user_id = s.user_id
+                    WHERE s.media_type = 'photo' AND s.status = 'approved' AND s.is_vip_pool = TRUE
+                    ORDER BY s.id DESC
+                    LIMIT %s;
+                    """,
+                    (safe_lim,),
+                )
+                return cur.fetchall()
+
             if pool_type == "tribute":
                 cur.execute(
                     """
@@ -1088,17 +1307,30 @@ def get_recent_users(limit: int = 8) -> list[tuple[int, str | None, str | None, 
             return [(int(r[0]), r[1], r[2], float(r[3]), bool(r[4]), bool(r[5])) for r in cur.fetchall()]
 
 
-def get_user_summary(user_id: int) -> tuple[int, str | None, str | None, float, bool, int, bool] | None:
+def get_user_summary(user_id: int) -> tuple[int, str | None, str | None, float, bool, int, bool, bool, bool] | None:
     with get_db_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT user_id, username, full_name, points, is_banned, streak_count, is_vip FROM users WHERE user_id = %s;",
+                """
+                SELECT user_id, username, full_name, points, is_banned, streak_count, is_vip, is_tribute, is_commentator
+                FROM users WHERE user_id = %s;
+                """,
                 (user_id,),
             )
             row = cur.fetchone()
             if not row:
                 return None
-            return int(row[0]), row[1], row[2], float(row[3]), bool(row[4]), int(row[5] or 0), bool(row[6])
+            return (
+                int(row[0]),
+                row[1],
+                row[2],
+                float(row[3]),
+                bool(row[4]),
+                int(row[5] or 0),
+                bool(row[6]),
+                bool(row[7]),
+                bool(row[8]),
+            )
 
 
 def resolve_user_by_query(query: str) -> tuple[int, str | None, str | None] | None:
@@ -1217,17 +1449,20 @@ def get_bot_stats() -> dict:
                        COUNT(*) FILTER (WHERE media_type = 'photo' AND status = 'approved' AND is_vip_pool = FALSE),
                        COUNT(*) FILTER (WHERE media_type = 'video' AND status = 'approved' AND is_vip_pool = FALSE),
                        COUNT(*) FILTER (WHERE media_type = 'photo' AND status = 'approved' AND is_vip_pool = TRUE),
-                       COUNT(*) FILTER (WHERE media_type = 'photo' AND status = 'approved' AND is_tribute_pool = TRUE)
+                       COUNT(*) FILTER (WHERE media_type = 'photo' AND status = 'approved' AND is_tribute_pool = TRUE),
+                       COUNT(*) FILTER (WHERE media_type = 'photo' AND status = 'approved' AND is_commentator_pool = TRUE)
                 FROM submissions;
                 """
             )
-            s_row = cur.fetchone() or (0, 0, 0, 0, 0, 0, 0)
+            s_row = cur.fetchone() or (0, 0, 0, 0, 0, 0, 0, 0)
             cur.execute("SELECT COUNT(*) FROM delete_requests WHERE status = 'pending';")
             d_row = cur.fetchone() or (0,)
             cur.execute("SELECT COUNT(*) FROM support_tickets WHERE status = 'open';")
             t_row = cur.fetchone() or (0,)
             cur.execute("SELECT COUNT(*) FROM game_submissions WHERE game_type = 'arouse' AND verdict IS NULL;")
             a_row = cur.fetchone() or (0,)
+            cur.execute("SELECT COUNT(*) FROM user_quests WHERE status IN ('active', 'review');")
+            q_row = cur.fetchone() or (0,)
 
     return {
         "total_users": int(u_row[0]),
@@ -1241,9 +1476,11 @@ def get_bot_stats() -> dict:
         "approved_videos": int(s_row[4]),
         "vip_photos": int(s_row[5]),
         "tribute_photos": int(s_row[6]),
+        "commentator_photos": int(s_row[7]),
         "pending_deletes": int(d_row[0]),
         "open_tickets": int(t_row[0]),
         "pending_arouse": int(a_row[0]),
+        "open_quests": int(q_row[0]),
     }
 
 
@@ -1410,17 +1647,17 @@ def get_user_submission_counts(user_id: int) -> tuple[int, int, int]:
             return int(row[0]), int(row[1]), int(row[2])
 
 
-def get_user_submissions_detailed(user_id: int, limit: int = 10) -> list[tuple[int, str, str, str | None, str, bool]]:
+def get_user_submissions_detailed(user_id: int, limit: int = 10) -> list[tuple[int, str, str, str | None, str, bool, bool, bool]]:
     with get_db_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT id, media_type, file_id, caption, status, is_vip_pool
+                SELECT id, media_type, file_id, caption, status, is_vip_pool, is_tribute_pool, is_commentator_pool
                 FROM submissions WHERE user_id = %s ORDER BY id DESC LIMIT %s;
                 """,
                 (user_id, limit),
             )
-            return [(int(r[0]), str(r[1]), str(r[2]), r[3], str(r[4]), bool(r[5])) for r in cur.fetchall()]
+            return [(int(r[0]), str(r[1]), str(r[2]), r[3], str(r[4]), bool(r[5]), bool(r[6]), bool(r[7])) for r in cur.fetchall()]
 
 
 def get_submission_for_user(submission_id: int, user_id: int) -> tuple[int, str, str | None, str] | None:
@@ -1523,7 +1760,8 @@ def get_pending_media_for_admin(limit: int = 25) -> list[tuple]:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT s.id, s.user_id, u.username, u.full_name, s.media_type, s.file_id, s.caption
+                SELECT s.id, s.user_id, u.username, u.full_name, s.media_type, s.file_id, s.caption,
+                       s.is_tribute_pool, s.is_commentator_pool
                 FROM submissions s LEFT JOIN users u ON u.user_id = s.user_id
                 WHERE s.status = 'pending' AND s.media_type IN ('photo', 'video')
                 ORDER BY s.id ASC LIMIT %s;
@@ -1596,12 +1834,18 @@ def build_moderation_keyboard(
     owner_user_id: int | None = None,
 ) -> InlineKeyboardMarkup:
     pts_str = fmt_pts(get_reward_for_media(media_type))
+    trib_pts_str = fmt_pts(TRIBUTE_REWARD_POINTS)
+    comm_pts_str = fmt_pts(COMMENTATOR_REWARD_POINTS)
     rows = [
         [
             InlineKeyboardButton(text=f"Onayla (+{pts_str})", callback_data=f"approve:{submission_id}:{pts_str}"),
             InlineKeyboardButton(text="VIP", callback_data=f"approve_vip:{submission_id}:{pts_str}"),
             InlineKeyboardButton(text="Reddet", callback_data=f"reject:{submission_id}"),
-        ]
+        ],
+        [
+            InlineKeyboardButton(text=f"Tribute Havuzu (+{trib_pts_str})", callback_data=f"approve_tribute:{submission_id}:{trib_pts_str}"),
+            InlineKeyboardButton(text=f"Yorumcu Havuzu (+{comm_pts_str})", callback_data=f"approve_commentator:{submission_id}:{comm_pts_str}"),
+        ],
     ]
     if owner_user_id is not None:
         rows.append(
@@ -1667,7 +1911,11 @@ def build_send_media_menu_keyboard() -> InlineKeyboardMarkup:
         [
             InlineKeyboardButton(text="Medya Gonder Puan Kazan", callback_data="upload_mode:standard"),
             InlineKeyboardButton(text="VIP Medya Gonder", callback_data="upload_mode:vip"),
-        ]
+        ],
+        [
+            InlineKeyboardButton(text="Tribute Gonder", callback_data="upload_mode:tribute"),
+            InlineKeyboardButton(text="Yorumcu Medya Gonder", callback_data="upload_mode:commentator"),
+        ],
     ]
     return with_back(rows, "menu:main")
 
@@ -1679,7 +1927,10 @@ def build_gallery_history_menu_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="Havuzdan Cikanlar", callback_data="gal_hist:removed"),
         ],
         [
+            InlineKeyboardButton(text="VIP Havuzu", callback_data="gal_hist:vip"),
             InlineKeyboardButton(text="Tribute Havuzu", callback_data="gal_hist:tribute"),
+        ],
+        [
             InlineKeyboardButton(text="Yorumcu", callback_data="gal_hist:commentator"),
         ],
     ]
@@ -1777,7 +2028,13 @@ def build_admin_panel_keyboard() -> InlineKeyboardMarkup:
     return with_back(rows, "menu:main")
 
 
-def build_user_manage_keyboard(target_uid: int, is_banned: bool, is_vip: bool) -> InlineKeyboardMarkup:
+def build_user_manage_keyboard(
+    target_uid: int,
+    is_banned: bool,
+    is_vip: bool,
+    is_tribute: bool,
+    is_commentator: bool,
+) -> InlineKeyboardMarkup:
     ban_btn = (
         InlineKeyboardButton(text="Yasak Kaldir", callback_data=f"umg:unban:{target_uid}")
         if is_banned
@@ -1788,9 +2045,20 @@ def build_user_manage_keyboard(target_uid: int, is_banned: bool, is_vip: bool) -
         if is_vip
         else InlineKeyboardButton(text="VIP Yap", callback_data=f"umg:vip:{target_uid}")
     )
+    trib_btn = (
+        InlineKeyboardButton(text="Tribute Yetki Al", callback_data=f"umg:trib_off:{target_uid}")
+        if is_tribute
+        else InlineKeyboardButton(text="Tribute Yetki Ver", callback_data=f"umg:trib_on:{target_uid}")
+    )
+    comm_btn = (
+        InlineKeyboardButton(text="Yorumcu Yetki Al", callback_data=f"umg:comm_off:{target_uid}")
+        if is_commentator
+        else InlineKeyboardButton(text="Yorumcu Yetki Ver", callback_data=f"umg:comm_on:{target_uid}")
+    )
     rows = [
         [InlineKeyboardButton(text="Mesaj At", callback_data=f"umg:dm:{target_uid}"), ban_btn],
         [vip_btn],
+        [trib_btn, comm_btn],
         [
             InlineKeyboardButton(text="+1 Puan", callback_data=f"umg:padd:{target_uid}:1"),
             InlineKeyboardButton(text="+5 Puan", callback_data=f"umg:padd:{target_uid}:5"),
@@ -2267,7 +2535,12 @@ async def _send_banned_users_screen(bot: Bot, chat_id: int, page: int = 0, edit_
 async def _send_pool_history_items(bot: Bot, chat_id: int, hist_type: str, count: int) -> None:
     rows = await run_db(get_pool_photos, hist_type, count)
     if not rows:
-        label = "Tribute medya havuzunda" if hist_type == "tribute" else "Yorumcu havuzunda"
+        label_map = {
+            "vip": "VIP havuzunda",
+            "tribute": "Tribute medya havuzunda",
+            "commentator": "Yorumcu havuzunda",
+        }
+        label = label_map.get(hist_type, "Havuzda")
         await bot.send_message(
             chat_id=chat_id,
             text=f"{label} gosterilecek kayit bulunamadi.",
@@ -2275,7 +2548,20 @@ async def _send_pool_history_items(bot: Bot, chat_id: int, hist_type: str, count
         )
         return
 
-    if hist_type == "tribute":
+    if hist_type == "vip":
+        await bot.send_message(chat_id=chat_id, text=f"VIP Havuzu Gecmisi ({len(rows)} foto):")
+        for sub_id, file_id, caption, status, o_uid, o_user, o_name, created_at in rows:
+            ts = created_at.strftime("%d.%m.%Y %H:%M") if hasattr(created_at, "strftime") else str(created_at)
+            owner_html = fmt_copyable_user(int(o_uid), o_user, o_name) if o_uid else "-"
+            cap_html = (
+                f"<b>[VIP Havuzu] #{sub_id}</b> ({html.escape(str(status))})\n"
+                f"Ekleyen: {owner_html}\n"
+                f"Tarih: {html.escape(ts)}"
+                + (f"\nNot: {html.escape(caption)}" if caption else "")
+            )
+            await bot.send_photo(chat_id=chat_id, photo=file_id, caption=cap_html[:1024], parse_mode="HTML")
+            await asyncio.sleep(0.25)
+    elif hist_type == "tribute":
         await bot.send_message(chat_id=chat_id, text=f"Tribute Medya Havuzu ({len(rows)} foto):")
         for sub_id, file_id, caption, status, o_uid, o_user, o_name, created_at in rows:
             ts = created_at.strftime("%d.%m.%Y %H:%M") if hasattr(created_at, "strftime") else str(created_at)
@@ -2303,7 +2589,7 @@ async def _send_pool_history_items(bot: Bot, chat_id: int, hist_type: str, count
 
 
 async def _send_gallery_hist_by_count(bot: Bot, chat_id: int, hist_type: str, count: int) -> None:
-    if hist_type in ("tribute", "commentator"):
+    if hist_type in ("vip", "tribute", "commentator"):
         await _send_pool_history_items(bot, chat_id, hist_type, count)
         return
 
@@ -2441,8 +2727,8 @@ async def _build_stats_html() -> str:
         "<b>Bot Istatistikleri</b>\n"
         f"• Kullanici: {s['total_users']} (Yasakli: {s['banned_users']}, VIP: {s['vip_users']})\n"
         f"• Toplam puan: {fmt_pts(s['total_points'])}\n"
-        f"• Standart onayli: {s['approved_photos']} foto, {s['approved_videos']} video | VIP foto: {s['vip_photos']} | Tribute: {s['tribute_photos']}\n"
-        f"• Bekleyen: {s['pending_subs']} | Bekleyen VIP: {s['pending_vip_subs']} | Azdirici: {s['pending_arouse']}\n"
+        f"• Standart onayli: {s['approved_photos']} foto, {s['approved_videos']} video | VIP foto: {s['vip_photos']} | Tribute: {s['tribute_photos']} | Yorumcu: {s['commentator_photos']}\n"
+        f"• Bekleyen: {s['pending_subs']} | Bekleyen VIP: {s['pending_vip_subs']} | Azdirici: {s['pending_arouse']} | Acik Gorev: {s['open_quests']}\n"
         f"• Bekleyen silme: {s['pending_deletes']} | Acik destek: {s['open_tickets']}\n"
         f"• Galeri hedefi: {s['approved_photos'] + s['vip_photos']}/{goal}"
     )
@@ -2489,8 +2775,9 @@ async def _send_pending_media_batch(bot: Bot, chat_id: int) -> None:
     if not rows:
         await bot.send_message(chat_id=chat_id, text="Onay bekleyen icerik yok.", reply_markup=with_back([], "menu:admin"))
         return
-    for sub_id, uid, username, full_name, media_type, file_id, caption in rows:
-        info = f"<b>Bekleyen #{sub_id}</b> [{media_type}]\nGonderen: {fmt_copyable_user(int(uid), username, full_name)}\nNot: {html.escape(caption or '-')}"
+    for sub_id, uid, username, full_name, media_type, file_id, caption, is_trib, is_comm in rows:
+        tags = (" [TRIBUTE]" if is_trib else "") + (" [YORUMCU]" if is_comm else "")
+        info = f"<b>Bekleyen #{sub_id}</b> [{media_type}]{tags}\nGonderen: {fmt_copyable_user(int(uid), username, full_name)}\nNot: {html.escape(caption or '-')}"
         kb = build_moderation_keyboard(int(sub_id), media_type, owner_user_id=int(uid))
         if media_type == "video":
             await bot.send_video(chat_id=chat_id, video=file_id, caption=info[:1024], parse_mode="HTML", reply_markup=kb, request_timeout=180)
@@ -2525,8 +2812,9 @@ async def _send_user_submissions_visual(bot: Bot, chat_id: int, user_id: int) ->
     if not rows:
         await bot.send_message(chat_id=chat_id, text="Henuz gonderin yok.", reply_markup=with_back([], "menu:gallery"))
         return
-    for sub_id, media_type, file_id, caption, status, is_vip in rows:
-        cap_html = f"<b>{media_type.upper()} #{sub_id}</b> | {html.escape(status)}" + (" [VIP]" if is_vip else "") + (f"\n{html.escape(caption)}" if caption else "")
+    for sub_id, media_type, file_id, caption, status, is_vip, is_trib, is_comm in rows:
+        pool_tag = (" [VIP]" if is_vip else "") + (" [TRIBUTE]" if is_trib else "") + (" [YORUMCU]" if is_comm else "")
+        cap_html = f"<b>{media_type.upper()} #{sub_id}</b> | {html.escape(status)}{pool_tag}" + (f"\n{html.escape(caption)}" if caption else "")
         kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Silme Talebi", callback_data=f"delpick:{sub_id}")]])
         if media_type == "video":
             await bot.send_video(chat_id=chat_id, video=file_id, caption=cap_html[:1024], parse_mode="HTML", reply_markup=kb, request_timeout=180)
@@ -2551,10 +2839,11 @@ async def cmd_start(message: Message) -> None:
         txt += (
             "\n\n<b>Admin Komutlari:</b>\n"
             "/panel - Admin paneli\n"
+            "/gorevver &lt;id|@user&gt; &lt;puan&gt; &lt;gorev&gt; - Kullaniciya gorev ver\n"
             "/banliste - Toplu banli listesi\n"
             "/yasakkaldir &lt;id&gt; - Yasak kaldir\n"
             "/vip &lt;yap|cikar&gt; &lt;id|@user&gt; - VIP yetki\n"
-            "/galerigecmis - Eklenen/Cikan/Tribute/Yorumcu gecmisi\n"
+            "/galerigecmis - Eklenen/Cikan/VIP/Tribute/Yorumcu gecmisi\n"
             "/foton &lt;no&gt; - Foto numarasi ile gecmis\n"
             "/randomdagitim - Random dagitim paneli\n"
             "/azdirici - Azdirici oyun listesi"
@@ -2562,7 +2851,7 @@ async def cmd_start(message: Message) -> None:
     await message.answer(txt, parse_mode="HTML", reply_markup=build_user_main_menu_keyboard(is_admin=is_adm))
 
 
-@router.message(Command("panel", "admin", "banliste", "yasakkaldir", "yasakla", "vip", "galerigecmis", "foton", "randomdagitim", "azdirici"))
+@router.message(Command("panel", "admin", "gorevver", "banliste", "yasakkaldir", "yasakla", "vip", "galerigecmis", "foton", "randomdagitim", "azdirici"))
 async def cmd_admin_commands(message: Message, bot: Bot) -> None:
     if not message.from_user or not is_admin_user(message.from_user.id):
         return
@@ -2571,6 +2860,38 @@ async def cmd_admin_commands(message: Message, bot: Bot) -> None:
 
     if cmd in ("panel", "admin"):
         await message.answer("Admin Paneli:", reply_markup=build_admin_panel_keyboard())
+    elif cmd == "gorevver":
+        if len(parts) < 4:
+            await message.answer("Kullanim: /gorevver &lt;id|@kullaniciadi&gt; &lt;puan&gt; &lt;gorev_metni&gt;", parse_mode="HTML")
+            return
+        target = await run_db(resolve_user_by_query, parts[1])
+        if not target:
+            await message.answer("Kullanici bulunamadi.")
+            return
+        rew_val = _parse_float(parts[2])
+        if rew_val is None or rew_val <= 0:
+            await message.answer("Gecerli bir puan degeri yaz (ornek: 2).")
+            return
+        q_title = " ".join(parts[3:]).strip()
+        q_id = await run_db(assign_user_quest, target[0], q_title, rew_val)
+        await message.answer(
+            f"Gorev #{q_id} atandi -> {fmt_copyable_user(target[0], target[1], target[2])}\n"
+            f"Gorev: {html.escape(q_title)} (+{fmt_pts(rew_val)}p)",
+            parse_mode="HTML",
+        )
+        try:
+            await bot.send_message(
+                chat_id=target[0],
+                text=(
+                    f"<b>Yeni Gorev #{q_id}</b>\n"
+                    f"Gorev: {html.escape(q_title)}\n"
+                    f"Odul: +{fmt_pts(rew_val)} puan\n"
+                    f"Gorevler menusunden takip edebilirsin."
+                ),
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
     elif cmd == "banliste":
         await _send_banned_users_screen(bot, message.chat.id, page=0)
     elif cmd == "yasakkaldir":
@@ -2699,7 +3020,10 @@ async def handle_all_callbacks(callback: CallbackQuery, bot: Bot) -> None:
             "<b>Medya Gonderme Menusu</b>\n"
             "• <b>Medya Gonder Puan Kazan</b>: Standart onayli havuz icin fotograf/video gonder.\n"
             "• <b>VIP Medya Gonder</b>: En iyi fotograf/videolarini gonder; admin 1-5 puan verirse "
-            "VIP havuza alinir, reddedilirse normal onay menusune duser."
+            "VIP havuza alinir, reddedilirse normal onay menusune duser.\n"
+            "• <b>Tribute Gonder</b>: Tribute yaptirmak istedigin resim/videoyu gonder; onaylanirsa "
+            "Tribute Havuzuna eklenir.\n"
+            "• <b>Yorumcu Medya Gonder</b>: Yorumcu havuzu icin resim/video gonder."
         )
         if msg:
             await msg.edit_text(txt, parse_mode="HTML", reply_markup=build_send_media_menu_keyboard())
@@ -2708,12 +3032,19 @@ async def handle_all_callbacks(callback: CallbackQuery, bot: Bot) -> None:
     if data.startswith("upload_mode:"):
         mode = data.split(":")[1]
         clear_pending_for_user(uid)
-        pending_user_upload_mode[uid] = "vip" if mode == "vip" else "standard"
-        await callback.answer()
         if mode == "vip":
+            pending_user_upload_mode[uid] = "vip"
             prompt = "<b>VIP Medya Gonder</b> secildi. En iyi fotograf veya videonu simdi gonder:"
+        elif mode == "tribute":
+            pending_user_upload_mode[uid] = "tribute"
+            prompt = "<b>Tribute Gonder</b> secildi. Tribute yaptiracagin resim veya videoyu simdi gonder:"
+        elif mode == "commentator":
+            pending_user_upload_mode[uid] = "commentator"
+            prompt = "<b>Yorumcu Medya Gonder</b> secildi. Yorumcu havuzu icin resim veya videonu simdi gonder:"
         else:
+            pending_user_upload_mode[uid] = "standard"
             prompt = "<b>Medya Gonder Puan Kazan</b> secildi. Fotograf veya videonu simdi gonder:"
+        await callback.answer()
         if msg:
             await msg.edit_text(prompt, parse_mode="HTML", reply_markup=with_back([], "menu:send_media"))
         return
@@ -2753,7 +3084,7 @@ async def handle_all_callbacks(callback: CallbackQuery, bot: Bot) -> None:
         await callback.answer()
         txt = (
             "<b>Gorevler ve Puan Menusu</b>\n"
-            "• Gorevler: Gunluk/haftalik oyun ve onayli icerik sayaclari\n"
+            "• Gorevler: Aktif gorevlerin ve oyun/icerik sayaclari\n"
             f"• Gunluk (+{fmt_pts(DAILY_REWARD_POINTS)}p): 24 saatte bir gunluk odul ve seri\n"
             f"• Paylas (+{fmt_pts(SHARE_REWARD_POINTS)}p): 24 saatte bir paylasim odulu"
         )
@@ -2851,13 +3182,50 @@ async def handle_all_callbacks(callback: CallbackQuery, bot: Bot) -> None:
     if data == "rew:quests":
         await callback.answer()
         d_plays, w_plays, w_app = await run_db(get_quest_stats, uid)
-        txt = (
-            "<b>Gorevler</b>\n"
-            f"• Gunluk oyun: {d_plays}\n"
-            f"• Haftalik oyun: {w_plays}\n"
-            f"• Haftalik onayli icerik: {w_app}"
+        active_q = await run_db(get_active_quests_for_user, uid)
+        lines = [
+            "<b>Gorevler</b>",
+            f"• Gunluk oyun: {d_plays} | Haftalik oyun: {w_plays} | Haftalik onayli icerik: {w_app}",
+        ]
+        q_btns: list[list[InlineKeyboardButton]] = []
+        if active_q:
+            lines.append("\n<b>Aktif Gorevlerin:</b>")
+            for q_id, q_title, q_pts in active_q:
+                lines.append(f"• #{q_id}: {html.escape(q_title)} (+{fmt_pts(q_pts)}p)")
+                q_btns.append([InlineKeyboardButton(text=f"Gorev #{q_id} Tamamlandi", callback_data=f"quest_done:{q_id}")])
+        else:
+            lines.append("\nSu an aktif ozel gorevin bulunmuyor.")
+        await bot.send_message(
+            chat_id=chat_id,
+            text="\n".join(lines),
+            parse_mode="HTML",
+            reply_markup=with_back(q_btns, "menu:rewards"),
         )
-        await bot.send_message(chat_id=chat_id, text=txt, parse_mode="HTML", reply_markup=with_back([], "menu:rewards"))
+        return
+
+    if data.startswith("quest_done:"):
+        q_id = int(data.split(":")[1])
+        ok, q_title, q_pts = await run_db(mark_quest_pending_review, q_id, uid)
+        if not ok or not q_title:
+            await callback.answer("Gorev bulunamadi veya zaten incelemede.", show_alert=True)
+            return
+        await bot.send_message(
+            chat_id=ADMIN_ID,
+            text=(
+                f"<b>Gorev Tamamlama Bildirimi #{q_id}</b>\n"
+                f"Kullanici: {fmt_copyable_user(uid, callback.from_user.username, callback.from_user.full_name)}\n"
+                f"Gorev: {html.escape(q_title)}\n"
+                f"Odul: +{fmt_pts(q_pts)} puan"
+            ),
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[[
+                    InlineKeyboardButton(text=f"Onayla (+{fmt_pts(q_pts)}p)", callback_data=f"qrev:app:{q_id}"),
+                    InlineKeyboardButton(text="Reddet", callback_data=f"qrev:rej:{q_id}"),
+                ]]
+            ),
+        )
+        await callback.answer("Gorev tamamlama bildirimin admine gonderildi.", show_alert=True)
         return
 
     if data == "rew:daily":
@@ -2884,7 +3252,16 @@ async def handle_all_callbacks(callback: CallbackQuery, bot: Bot) -> None:
     if data == "psup:profile":
         await callback.answer()
         pts = await run_db(get_user_points, uid)
-        vip_status = "VIP Uye" if await run_db(is_user_vip, uid) else "Standart Uye"
+        summary = await run_db(get_user_summary, uid)
+        status_parts = []
+        if summary:
+            if summary[6]:
+                status_parts.append("VIP")
+            if summary[7]:
+                status_parts.append("Tribute")
+            if summary[8]:
+                status_parts.append("Yorumcu")
+        vip_status = " / ".join(status_parts) if status_parts else "Standart Uye"
         rank, tot_u = await run_db(get_user_rank, uid)
         p_c, a_c, r_c = await run_db(get_user_submission_counts, uid)
         txt = (
@@ -2973,6 +3350,28 @@ async def handle_all_callbacks(callback: CallbackQuery, bot: Bot) -> None:
         await callback.answer("Bu alan sadece admine ozeldir.", show_alert=True)
         return
 
+    if data.startswith("qrev:"):
+        _, act, q_id_s = data.split(":")
+        q_id = int(q_id_s)
+        ok, q_uid, q_title, q_pts = await run_db(resolve_user_quest, q_id, act == "app")
+        if not ok or not q_uid:
+            await callback.answer("Gorev bulunamadi veya zaten islenmis.", show_alert=True)
+            return
+        if msg:
+            try:
+                await msg.edit_text((msg.text or "") + ("\n\nDurum: ONAYLANDI" if act == "app" else "\n\nDurum: REDDEDILDI"))
+            except Exception:
+                pass
+        try:
+            if act == "app":
+                await bot.send_message(chat_id=q_uid, text=f"Gorev #{q_id} ({q_title}) onaylandi ve +{fmt_pts(q_pts)} puan eklendi.")
+            else:
+                await bot.send_message(chat_id=q_uid, text=f"Gorev #{q_id} ({q_title}) henuz tamamlanmis sayilmadi, tekrar aktif.")
+        except Exception:
+            pass
+        await callback.answer("Islendi.")
+        return
+
     if data == "menu:admin":
         clear_pending_for_user(ADMIN_ID)
         await callback.answer()
@@ -2993,6 +3392,48 @@ async def handle_all_callbacks(callback: CallbackQuery, bot: Bot) -> None:
     if data == "apanel:pending_vip":
         await callback.answer("VIP bekleyenler yukleniyor...")
         await _send_pending_vip_batch(bot, chat_id)
+        return
+
+    if data.startswith("approve_tribute:"):
+        parts = data.split(":")
+        sub_id = int(parts[1])
+        rew_val = _parse_float(parts[2]) if len(parts) >= 3 else TRIBUTE_REWARD_POINTS
+        ok, t_uid = await run_db(approve_to_tribute_pool, sub_id, rew_val if rew_val is not None else TRIBUTE_REWARD_POINTS)
+        if not ok:
+            await callback.answer("Bu gonderi zaten islenmis veya bulunamadi.", show_alert=True)
+            return
+        if msg:
+            try:
+                await msg.edit_caption(caption=((msg.caption or "") + f"\n\nDurum: TRIBUTE HAVUZA ALINDI (+{fmt_pts(rew_val or 0)}p)")[:1024], reply_markup=None)
+            except Exception:
+                pass
+        if t_uid:
+            try:
+                await bot.send_message(chat_id=t_uid, text=f"Tribute gonderin #{sub_id} onaylandi ve Tribute Havuzuna eklendi.")
+            except Exception:
+                pass
+        await callback.answer("Tribute havuzuna alindi.", show_alert=True)
+        return
+
+    if data.startswith("approve_commentator:"):
+        parts = data.split(":")
+        sub_id = int(parts[1])
+        rew_val = _parse_float(parts[2]) if len(parts) >= 3 else COMMENTATOR_REWARD_POINTS
+        ok, c_uid = await run_db(approve_to_commentator_pool, sub_id, rew_val if rew_val is not None else COMMENTATOR_REWARD_POINTS)
+        if not ok:
+            await callback.answer("Bu gonderi zaten islenmis veya bulunamadi.", show_alert=True)
+            return
+        if msg:
+            try:
+                await msg.edit_caption(caption=((msg.caption or "") + f"\n\nDurum: YORUMCU HAVUZA ALINDI (+{fmt_pts(rew_val or 0)}p)")[:1024], reply_markup=None)
+            except Exception:
+                pass
+        if c_uid:
+            try:
+                await bot.send_message(chat_id=c_uid, text=f"Yorumcu gonderin #{sub_id} onaylandi ve Yorumcu Havuzuna eklendi.")
+            except Exception:
+                pass
+        await callback.answer("Yorumcu havuzuna alindi.", show_alert=True)
         return
 
     if data.startswith("vip_app:"):
@@ -3094,12 +3535,17 @@ async def handle_all_callbacks(callback: CallbackQuery, bot: Bot) -> None:
         summary = await run_db(get_user_summary, target_uid)
         await callback.answer()
         if summary and msg:
-            u_id, u_un, u_fn, pts, banned, streak, is_vip = summary
+            u_id, u_un, u_fn, pts, banned, streak, is_vip, is_trib, is_comm = summary
             txt = (
                 f"<b>Kullanici:</b> {fmt_copyable_user(u_id, u_un, u_fn)}\n"
-                f"Puan: {fmt_pts(pts)} | Seri: {streak}g | VIP: {'Evet' if is_vip else 'Hayir'} | Ban: {'Evet' if banned else 'Hayir'}"
+                f"Puan: {fmt_pts(pts)} | Seri: {streak}g\n"
+                f"VIP: {'Evet' if is_vip else 'Hayir'} | Tribute: {'Evet' if is_trib else 'Hayir'} | Yorumcu: {'Evet' if is_comm else 'Hayir'} | Ban: {'Evet' if banned else 'Hayir'}"
             )
-            await msg.edit_text(txt, parse_mode="HTML", reply_markup=build_user_manage_keyboard(u_id, banned, is_vip))
+            await msg.edit_text(
+                txt,
+                parse_mode="HTML",
+                reply_markup=build_user_manage_keyboard(u_id, banned, is_vip, is_trib, is_comm),
+            )
         return
 
     if data.startswith("umg:"):
@@ -3122,6 +3568,18 @@ async def handle_all_callbacks(callback: CallbackQuery, bot: Bot) -> None:
         elif act == "unvip":
             await run_db(set_user_vip, target_uid, False)
             await callback.answer("VIP uyelikten cikarildi.")
+        elif act == "trib_on":
+            await run_db(set_user_role_flag, target_uid, "tribute", True)
+            await callback.answer("Tribute yetkisi verildi.")
+        elif act == "trib_off":
+            await run_db(set_user_role_flag, target_uid, "tribute", False)
+            await callback.answer("Tribute yetkisi alindi.")
+        elif act == "comm_on":
+            await run_db(set_user_role_flag, target_uid, "commentator", True)
+            await callback.answer("Yorumcu yetkisi verildi.")
+        elif act == "comm_off":
+            await run_db(set_user_role_flag, target_uid, "commentator", False)
+            await callback.answer("Yorumcu yetkisi alindi.")
         elif act in ("padd", "psub") and len(parts) == 4:
             amt = float(parts[3])
             await run_db(adjust_user_points, target_uid, amt if act == "padd" else -amt)
@@ -3129,12 +3587,17 @@ async def handle_all_callbacks(callback: CallbackQuery, bot: Bot) -> None:
 
         summary = await run_db(get_user_summary, target_uid)
         if summary and msg:
-            u_id, u_un, u_fn, pts, banned, streak, is_vip = summary
+            u_id, u_un, u_fn, pts, banned, streak, is_vip, is_trib, is_comm = summary
             txt = (
                 f"<b>Kullanici:</b> {fmt_copyable_user(u_id, u_un, u_fn)}\n"
-                f"Puan: {fmt_pts(pts)} | Seri: {streak}g | VIP: {'Evet' if is_vip else 'Hayir'} | Ban: {'Evet' if banned else 'Hayir'}"
+                f"Puan: {fmt_pts(pts)} | Seri: {streak}g\n"
+                f"VIP: {'Evet' if is_vip else 'Hayir'} | Tribute: {'Evet' if is_trib else 'Hayir'} | Yorumcu: {'Evet' if is_comm else 'Hayir'} | Ban: {'Evet' if banned else 'Hayir'}"
             )
-            await msg.edit_text(txt, parse_mode="HTML", reply_markup=build_user_manage_keyboard(u_id, banned, is_vip))
+            await msg.edit_text(
+                txt,
+                parse_mode="HTML",
+                reply_markup=build_user_manage_keyboard(u_id, banned, is_vip, is_trib, is_comm),
+            )
         return
 
     if data.startswith("dmopen:"):
@@ -3178,6 +3641,7 @@ async def handle_all_callbacks(callback: CallbackQuery, bot: Bot) -> None:
         labels = {
             "added": "Havuza Eklenenler",
             "removed": "Havuzdan Cikanlar",
+            "vip": "VIP Havuzu",
             "tribute": "Tribute Havuzu",
             "commentator": "Yorumcu",
         }
@@ -3470,6 +3934,36 @@ async def handle_media(message: Message, bot: Bot) -> None:
             await bot.send_video(chat_id=ADMIN_ID, video=file_id, caption=vip_cap[:1024], parse_mode="HTML", reply_markup=vip_kb, request_timeout=180)
         else:
             await bot.send_photo(chat_id=ADMIN_ID, photo=file_id, caption=vip_cap[:1024], parse_mode="HTML", reply_markup=vip_kb)
+        return
+
+    if upload_mode == "tribute":
+        trib_sub_id = await run_db(create_tribute_pending_submission, uid, media_type, file_id, message.caption)
+        await message.answer(f"Tribute gonderin #{trib_sub_id} alindi ve admin onayina iletildi.")
+        trib_cap = (
+            f"<b>Yeni Tribute Gonderi #{trib_sub_id}</b> [{media_type}]\n"
+            f"Gonderen: {fmt_copyable_user(uid, message.from_user.username, message.from_user.full_name)}\n"
+            f"Not: {html.escape(message.caption or '-')}"
+        )
+        trib_kb = build_moderation_keyboard(trib_sub_id, media_type, owner_user_id=uid)
+        if media_type == "video":
+            await bot.send_video(chat_id=ADMIN_ID, video=file_id, caption=trib_cap[:1024], parse_mode="HTML", reply_markup=trib_kb, request_timeout=180)
+        else:
+            await bot.send_photo(chat_id=ADMIN_ID, photo=file_id, caption=trib_cap[:1024], parse_mode="HTML", reply_markup=trib_kb)
+        return
+
+    if upload_mode == "commentator":
+        comm_sub_id = await run_db(create_commentator_pending_submission, uid, media_type, file_id, message.caption)
+        await message.answer(f"Yorumcu gonderin #{comm_sub_id} alindi ve admin onayina iletildi.")
+        comm_cap = (
+            f"<b>Yeni Yorumcu Gonderi #{comm_sub_id}</b> [{media_type}]\n"
+            f"Gonderen: {fmt_copyable_user(uid, message.from_user.username, message.from_user.full_name)}\n"
+            f"Not: {html.escape(message.caption or '-')}"
+        )
+        comm_kb = build_moderation_keyboard(comm_sub_id, media_type, owner_user_id=uid)
+        if media_type == "video":
+            await bot.send_video(chat_id=ADMIN_ID, video=file_id, caption=comm_cap[:1024], parse_mode="HTML", reply_markup=comm_kb, request_timeout=180)
+        else:
+            await bot.send_photo(chat_id=ADMIN_ID, photo=file_id, caption=comm_cap[:1024], parse_mode="HTML", reply_markup=comm_kb)
         return
 
     sub_id = await run_db(create_submission, uid, media_type, file_id, message.caption)
