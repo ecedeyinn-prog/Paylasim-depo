@@ -90,6 +90,7 @@ pending_admin_gift_note_sub: dict[int, int] = {}
 pending_admin_goal_set: set[int] = set()
 pending_admin_broadcast: set[int] = set()
 pending_user_media_comment_sub: dict[int, int] = {}
+pending_commentator_photo_user: dict[int, int] = {}
 pending_number_pick_user: set[int] = set()
 pending_arouse_media_user: set[int] = set()
 pending_photo_lookup_admin: set[int] = set()
@@ -109,6 +110,7 @@ def clear_pending_for_user(uid: int) -> None:
     pending_support_category.pop(uid, None)
     pending_custom_delete_sub.pop(uid, None)
     pending_user_media_comment_sub.pop(uid, None)
+    pending_commentator_photo_user.pop(uid, None)
     pending_number_pick_user.discard(uid)
     pending_arouse_media_user.discard(uid)
     pending_user_upload_mode.pop(uid, None)
@@ -250,6 +252,8 @@ def init_db() -> None:
                     points DOUBLE PRECISION NOT NULL DEFAULT 0,
                     is_banned BOOLEAN NOT NULL DEFAULT FALSE,
                     is_vip BOOLEAN NOT NULL DEFAULT FALSE,
+                    is_tribute BOOLEAN NOT NULL DEFAULT FALSE,
+                    is_commentator BOOLEAN NOT NULL DEFAULT FALSE,
                     streak_count INTEGER NOT NULL DEFAULT 0,
                     daily_plays INTEGER NOT NULL DEFAULT 0,
                     weekly_plays INTEGER NOT NULL DEFAULT 0,
@@ -262,6 +266,8 @@ def init_db() -> None:
             cur.execute("ALTER TABLE users ALTER COLUMN points TYPE DOUBLE PRECISION;")
             cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_banned BOOLEAN NOT NULL DEFAULT FALSE;")
             cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_vip BOOLEAN NOT NULL DEFAULT FALSE;")
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_tribute BOOLEAN NOT NULL DEFAULT FALSE;")
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_commentator BOOLEAN NOT NULL DEFAULT FALSE;")
             cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS streak_count INTEGER NOT NULL DEFAULT 0;")
             cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS daily_plays INTEGER NOT NULL DEFAULT 0;")
             cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS weekly_plays INTEGER NOT NULL DEFAULT 0;")
@@ -278,11 +284,15 @@ def init_db() -> None:
                     caption TEXT,
                     status TEXT NOT NULL DEFAULT 'pending',
                     is_vip_pool BOOLEAN NOT NULL DEFAULT FALSE,
+                    is_tribute_pool BOOLEAN NOT NULL DEFAULT FALSE,
+                    is_commentator_pool BOOLEAN NOT NULL DEFAULT FALSE,
                     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 );
                 """
             )
             cur.execute("ALTER TABLE submissions ADD COLUMN IF NOT EXISTS is_vip_pool BOOLEAN NOT NULL DEFAULT FALSE;")
+            cur.execute("ALTER TABLE submissions ADD COLUMN IF NOT EXISTS is_tribute_pool BOOLEAN NOT NULL DEFAULT FALSE;")
+            cur.execute("ALTER TABLE submissions ADD COLUMN IF NOT EXISTS is_commentator_pool BOOLEAN NOT NULL DEFAULT FALSE;")
 
             cur.execute(
                 """
@@ -420,6 +430,22 @@ def set_user_vip(user_id: int, is_vip: bool) -> None:
             )
 
 
+def set_user_role_flag(user_id: int, role: str, enabled: bool) -> None:
+    col = "is_tribute" if role == "tribute" else "is_commentator"
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                INSERT INTO users (user_id, points, {col})
+                VALUES (%s, 0, %s)
+                ON CONFLICT (user_id) DO UPDATE
+                SET {col} = EXCLUDED.{col},
+                    updated_at = NOW();
+                """,
+                (user_id, enabled),
+            )
+
+
 def is_user_vip(user_id: int) -> bool:
     with get_db_connection() as conn:
         with conn.cursor() as cur:
@@ -502,6 +528,65 @@ def reject_vip_to_normal_pending(submission_id: int) -> tuple[bool, int | None, 
             if not row:
                 return False, None, None, None, None
             return True, int(row[0]), str(row[1]), str(row[2]), row[3]
+
+
+def mark_submission_commentator_pool(submission_id: int) -> None:
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE submissions SET is_commentator_pool = TRUE WHERE id = %s;",
+                (submission_id,),
+            )
+
+
+def get_pool_photos(pool_type: str, limit: int = 20) -> list[tuple]:
+    safe_lim = max(1, min(50, int(limit)))
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            if pool_type == "tribute":
+                cur.execute(
+                    """
+                    SELECT s.id, s.file_id, s.caption, s.status, s.user_id, u.username, u.full_name, s.created_at
+                    FROM submissions s
+                    LEFT JOIN users u ON u.user_id = s.user_id
+                    WHERE s.media_type = 'photo' AND s.status = 'approved' AND s.is_tribute_pool = TRUE
+                    ORDER BY s.id DESC
+                    LIMIT %s;
+                    """,
+                    (safe_lim,),
+                )
+                return cur.fetchall()
+
+            cur.execute(
+                """
+                SELECT
+                    s.id,
+                    s.file_id,
+                    s.caption,
+                    s.status,
+                    s.user_id,
+                    u.username,
+                    u.full_name,
+                    COALESCE(
+                        STRING_AGG(
+                            COALESCE(cu.username, cu.full_name, mc.user_id::text) || ': ' || mc.comment_text,
+                            ' | ' ORDER BY mc.id DESC
+                        ),
+                        '-'
+                    ) AS comments_summary
+                FROM submissions s
+                LEFT JOIN users u ON u.user_id = s.user_id
+                LEFT JOIN media_comments mc ON mc.submission_id = s.id
+                LEFT JOIN users cu ON cu.user_id = mc.user_id
+                WHERE s.media_type = 'photo'
+                  AND (s.is_commentator_pool = TRUE OR mc.id IS NOT NULL)
+                GROUP BY s.id, s.file_id, s.caption, s.status, s.user_id, u.username, u.full_name
+                ORDER BY s.id DESC
+                LIMIT %s;
+                """,
+                (safe_lim,),
+            )
+            return cur.fetchall()
 
 
 def get_banned_users_page(page: int = 0, page_size: int = 8) -> tuple[list[tuple[int, str | None, str | None, float]], int]:
@@ -1131,11 +1216,12 @@ def get_bot_stats() -> dict:
                        COUNT(*) FILTER (WHERE status = 'vip_pending'),
                        COUNT(*) FILTER (WHERE media_type = 'photo' AND status = 'approved' AND is_vip_pool = FALSE),
                        COUNT(*) FILTER (WHERE media_type = 'video' AND status = 'approved' AND is_vip_pool = FALSE),
-                       COUNT(*) FILTER (WHERE media_type = 'photo' AND status = 'approved' AND is_vip_pool = TRUE)
+                       COUNT(*) FILTER (WHERE media_type = 'photo' AND status = 'approved' AND is_vip_pool = TRUE),
+                       COUNT(*) FILTER (WHERE media_type = 'photo' AND status = 'approved' AND is_tribute_pool = TRUE)
                 FROM submissions;
                 """
             )
-            s_row = cur.fetchone() or (0, 0, 0, 0, 0, 0)
+            s_row = cur.fetchone() or (0, 0, 0, 0, 0, 0, 0)
             cur.execute("SELECT COUNT(*) FROM delete_requests WHERE status = 'pending';")
             d_row = cur.fetchone() or (0,)
             cur.execute("SELECT COUNT(*) FROM support_tickets WHERE status = 'open';")
@@ -1154,6 +1240,7 @@ def get_bot_stats() -> dict:
         "approved_photos": int(s_row[3]),
         "approved_videos": int(s_row[4]),
         "vip_photos": int(s_row[5]),
+        "tribute_photos": int(s_row[6]),
         "pending_deletes": int(d_row[0]),
         "open_tickets": int(t_row[0]),
         "pending_arouse": int(a_row[0]),
@@ -1583,6 +1670,20 @@ def build_send_media_menu_keyboard() -> InlineKeyboardMarkup:
         ]
     ]
     return with_back(rows, "menu:main")
+
+
+def build_gallery_history_menu_keyboard() -> InlineKeyboardMarkup:
+    rows = [
+        [
+            InlineKeyboardButton(text="Havuza Eklenenler", callback_data="gal_hist:added"),
+            InlineKeyboardButton(text="Havuzdan Cikanlar", callback_data="gal_hist:removed"),
+        ],
+        [
+            InlineKeyboardButton(text="Tribute Havuzu", callback_data="gal_hist:tribute"),
+            InlineKeyboardButton(text="Yorumcu", callback_data="gal_hist:commentator"),
+        ],
+    ]
+    return with_back(rows, "menu:admin")
 
 
 def build_games_menu_keyboard() -> InlineKeyboardMarkup:
@@ -2163,7 +2264,49 @@ async def _send_banned_users_screen(bot: Bot, chat_id: int, page: int = 0, edit_
         await bot.send_message(chat_id=chat_id, text=txt, parse_mode="HTML", reply_markup=kb)
 
 
+async def _send_pool_history_items(bot: Bot, chat_id: int, hist_type: str, count: int) -> None:
+    rows = await run_db(get_pool_photos, hist_type, count)
+    if not rows:
+        label = "Tribute medya havuzunda" if hist_type == "tribute" else "Yorumcu havuzunda"
+        await bot.send_message(
+            chat_id=chat_id,
+            text=f"{label} gosterilecek kayit bulunamadi.",
+            reply_markup=with_back([], "apanel:gallery_hist"),
+        )
+        return
+
+    if hist_type == "tribute":
+        await bot.send_message(chat_id=chat_id, text=f"Tribute Medya Havuzu ({len(rows)} foto):")
+        for sub_id, file_id, caption, status, o_uid, o_user, o_name, created_at in rows:
+            ts = created_at.strftime("%d.%m.%Y %H:%M") if hasattr(created_at, "strftime") else str(created_at)
+            owner_html = fmt_copyable_user(int(o_uid), o_user, o_name) if o_uid else "-"
+            cap_html = (
+                f"<b>[Tribute Havuzu] #{sub_id}</b> ({html.escape(str(status))})\n"
+                f"Ekleyen: {owner_html}\n"
+                f"Tarih: {html.escape(ts)}"
+                + (f"\nNot: {html.escape(caption)}" if caption else "")
+            )
+            await bot.send_photo(chat_id=chat_id, photo=file_id, caption=cap_html[:1024], parse_mode="HTML")
+            await asyncio.sleep(0.25)
+    else:
+        await bot.send_message(chat_id=chat_id, text=f"Yorumcu Havuzu ({len(rows)} foto):")
+        for sub_id, file_id, caption, status, o_uid, o_user, o_name, comments_summary in rows:
+            owner_html = fmt_copyable_user(int(o_uid), o_user, o_name) if o_uid else "-"
+            cap_html = (
+                f"<b>[Yorumcu] #{sub_id}</b> ({html.escape(str(status))})\n"
+                f"Ekleyen: {owner_html}\n"
+                f"Yorumlar: {html.escape(str(comments_summary))}"
+                + (f"\nNot: {html.escape(caption)}" if caption else "")
+            )
+            await bot.send_photo(chat_id=chat_id, photo=file_id, caption=cap_html[:1024], parse_mode="HTML")
+            await asyncio.sleep(0.25)
+
+
 async def _send_gallery_hist_by_count(bot: Bot, chat_id: int, hist_type: str, count: int) -> None:
+    if hist_type in ("tribute", "commentator"):
+        await _send_pool_history_items(bot, chat_id, hist_type, count)
+        return
+
     if hist_type == "added":
         rows = await run_db(get_unique_added_photos, count)
         if not rows:
@@ -2298,7 +2441,7 @@ async def _build_stats_html() -> str:
         "<b>Bot Istatistikleri</b>\n"
         f"• Kullanici: {s['total_users']} (Yasakli: {s['banned_users']}, VIP: {s['vip_users']})\n"
         f"• Toplam puan: {fmt_pts(s['total_points'])}\n"
-        f"• Standart onayli: {s['approved_photos']} foto, {s['approved_videos']} video | VIP foto: {s['vip_photos']}\n"
+        f"• Standart onayli: {s['approved_photos']} foto, {s['approved_videos']} video | VIP foto: {s['vip_photos']} | Tribute: {s['tribute_photos']}\n"
         f"• Bekleyen: {s['pending_subs']} | Bekleyen VIP: {s['pending_vip_subs']} | Azdirici: {s['pending_arouse']}\n"
         f"• Bekleyen silme: {s['pending_deletes']} | Acik destek: {s['open_tickets']}\n"
         f"• Galeri hedefi: {s['approved_photos'] + s['vip_photos']}/{goal}"
@@ -2411,7 +2554,7 @@ async def cmd_start(message: Message) -> None:
             "/banliste - Toplu banli listesi\n"
             "/yasakkaldir &lt;id&gt; - Yasak kaldir\n"
             "/vip &lt;yap|cikar&gt; &lt;id|@user&gt; - VIP yetki\n"
-            "/galerigecmis - Eklenen/Cikan gecmisi\n"
+            "/galerigecmis - Eklenen/Cikan/Tribute/Yorumcu gecmisi\n"
             "/foton &lt;no&gt; - Foto numarasi ile gecmis\n"
             "/randomdagitim - Random dagitim paneli\n"
             "/azdirici - Azdirici oyun listesi"
@@ -2462,13 +2605,7 @@ async def cmd_admin_commands(message: Message, bot: Bot) -> None:
     elif cmd == "galerigecmis":
         await message.answer(
             "Galeri Gecmisi:",
-            reply_markup=with_back(
-                [[
-                    InlineKeyboardButton(text="Havuza Eklenenler", callback_data="gal_hist:added"),
-                    InlineKeyboardButton(text="Havuzdan Cikanlar", callback_data="gal_hist:removed"),
-                ]],
-                "menu:admin",
-            ),
+            reply_markup=build_gallery_history_menu_keyboard(),
         )
     elif cmd == "foton":
         if len(parts) == 2 and parts[1].isdigit():
@@ -2785,13 +2922,17 @@ async def handle_all_callbacks(callback: CallbackQuery, bot: Bot) -> None:
             await msg.edit_text(f"[{cat_lbl}] secildi. Mesajini yaz:", reply_markup=with_back([], "menu:profile_sup"))
         return
 
-    # Yorum & Silme Talebi
+    # Yorumcu Gorevi & Silme Talebi
     if data.startswith("mcomment:"):
         sub_id = int(data.split(":")[1])
         clear_pending_for_user(uid)
-        pending_user_media_comment_sub[uid] = sub_id
+        pending_commentator_photo_user[uid] = sub_id
         await callback.answer()
-        await bot.send_message(chat_id=chat_id, text=f"Gonderi #{sub_id} icin yorumunu yaz:", reply_markup=with_back([], "menu:main"))
+        await bot.send_message(
+            chat_id=chat_id,
+            text=f"Yorumcu Gorevi — Foto #{sub_id} icin yorumunu yaz:",
+            reply_markup=with_back([], "menu:main"),
+        )
         return
 
     if data.startswith("delpick:"):
@@ -3025,13 +3166,7 @@ async def handle_all_callbacks(callback: CallbackQuery, bot: Bot) -> None:
         if msg:
             await msg.edit_text(
                 "Galeri Gecmisi: Listeyi sec, sonra kac adet gonderilecegini yaz.",
-                reply_markup=with_back(
-                    [[
-                        InlineKeyboardButton(text="Havuza Eklenenler", callback_data="gal_hist:added"),
-                        InlineKeyboardButton(text="Havuzdan Cikanlar", callback_data="gal_hist:removed"),
-                    ]],
-                    "menu:admin",
-                ),
+                reply_markup=build_gallery_history_menu_keyboard(),
             )
         return
 
@@ -3040,10 +3175,16 @@ async def handle_all_callbacks(callback: CallbackQuery, bot: Bot) -> None:
         clear_pending_for_user(ADMIN_ID)
         pending_gallery_hist_type[ADMIN_ID] = h_type
         pending_gallery_hist_count_admin.add(ADMIN_ID)
-        lbl = "Havuza Eklenenler" if h_type == "added" else "Havuzdan Cikanlar"
+        labels = {
+            "added": "Havuza Eklenenler",
+            "removed": "Havuzdan Cikanlar",
+            "tribute": "Tribute Havuzu",
+            "commentator": "Yorumcu",
+        }
+        lbl = labels.get(h_type, h_type)
         await callback.answer()
         if msg:
-            await msg.edit_text(f"{lbl} secildi. Kac resim gondermemi istersin?", reply_markup=with_back([], "apanel:gallery_hist"))
+            await msg.edit_text(f"{lbl} secildi. Kac foto gondermemi istersin?", reply_markup=with_back([], "apanel:gallery_hist"))
         return
 
     if data == "apanel:photo_lookup":
@@ -3443,9 +3584,26 @@ async def handle_text_flows(message: Message, bot: Bot) -> None:
         await run_db(record_gallery_sent, uid, sub_id)
         return
 
+    if uid in pending_commentator_photo_user:
+        sub_id = pending_commentator_photo_user.pop(uid)
+        c_id = await run_db(create_media_comment, sub_id, uid, txt)
+        await run_db(mark_submission_commentator_pool, sub_id)
+        await bot.send_message(
+            chat_id=ADMIN_ID,
+            text=(
+                f"<b>Yorumcu Yorumu #{c_id}</b> | Foto #{sub_id}\n"
+                f"Yorumcu: {fmt_copyable_user(uid, message.from_user.username, message.from_user.full_name)}\n"
+                f"Yorum: {html.escape(txt)}"
+            ),
+            parse_mode="HTML",
+        )
+        await message.answer(f"Foto #{sub_id} icin yorumun kaydedildi ve yorumcu havuzuna islendi.")
+        return
+
     if uid in pending_user_media_comment_sub:
         sub_id = pending_user_media_comment_sub.pop(uid)
         c_id = await run_db(create_media_comment, sub_id, uid, txt)
+        await run_db(mark_submission_commentator_pool, sub_id)
         await bot.send_message(
             chat_id=ADMIN_ID,
             text=f"<b>Yorum #{c_id}</b> | Gonderi #{sub_id} | {fmt_copyable_user(uid, message.from_user.username, message.from_user.full_name)}\n{html.escape(txt)}",
