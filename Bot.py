@@ -927,44 +927,6 @@ def close_poll_db(poll_id: int) -> bool:
             return cur.fetchone() is not None
 
 
-def get_master_history_summary(limit: int = 20) -> tuple[dict[str, int], list[tuple]]:
-    with get_db_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT
-                    COUNT(*) FILTER (WHERE status = 'approved' AND is_vip_pool = FALSE AND is_tribute_pool = FALSE AND is_commentator_pool = FALSE) AS std_cnt,
-                    COUNT(*) FILTER (WHERE status = 'approved' AND is_vip_pool = TRUE) AS vip_cnt,
-                    COUNT(*) FILTER (WHERE status = 'approved' AND is_tribute_pool = TRUE) AS trib_cnt,
-                    COUNT(*) FILTER (WHERE status = 'approved' AND is_commentator_pool = TRUE) AS comm_cnt,
-                    COUNT(*) FILTER (WHERE status IN ('pending', 'vip_pending')) AS pend_cnt
-                FROM submissions;
-                """
-            )
-            c_row = cur.fetchone() or (0, 0, 0, 0, 0)
-            cur.execute(
-                """
-                SELECT s.id, s.media_type, s.status, s.is_vip_pool, s.is_tribute_pool, s.is_commentator_pool,
-                       s.user_id, u.username, s.caption, s.created_at
-                FROM submissions s
-                LEFT JOIN users u ON u.user_id = s.user_id
-                WHERE s.status <> 'deleted'
-                ORDER BY s.id DESC
-                LIMIT %s;
-                """,
-                (limit,),
-            )
-            rows = cur.fetchall()
-    totals = {
-        "standart": int(c_row[0] or 0),
-        "vip": int(c_row[1] or 0),
-        "tribute": int(c_row[2] or 0),
-        "yorumcu": int(c_row[3] or 0),
-        "bekleyen": int(c_row[4] or 0),
-    }
-    return totals, rows
-
-
 def get_user_gallery_history(user_id: int, limit: int = 15) -> list[tuple]:
     safe_lim = max(1, min(30, int(limit)))
     with get_db_connection() as conn:
@@ -1860,13 +1822,31 @@ def get_removed_pool_photos(limit: int = 20) -> list[tuple]:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT s.id, s.file_id, s.caption, s.status, s.is_vip_pool,
-                       s.user_id, u.username, u.full_name,
-                       COALESCE(s.removed_at, s.created_at) AS removed_time
-                FROM submissions s
-                LEFT JOIN users u ON u.user_id = s.user_id
-                WHERE s.status IN ('deleted', 'rejected')
-                ORDER BY s.id DESC
+                SELECT *
+                FROM (
+                    SELECT DISTINCT ON (s.id)
+                           s.id,
+                           s.media_type,
+                           s.file_id,
+                           s.caption,
+                           CASE
+                               WHEN s.status IN ('deleted', 'rejected') THEN s.status
+                               ELSE 'sent_to_user'
+                           END AS event_status,
+                           s.is_vip_pool,
+                           COALESCE(g.recipient_user_id, s.user_id) AS ref_uid,
+                           COALESCE(ru.username, u.username) AS ref_uname,
+                           COALESCE(ru.full_name, u.full_name) AS ref_fname,
+                           COALESCE(g.sent_at, s.removed_at, s.created_at) AS event_time,
+                           COALESCE(g.id, s.id) AS sort_key
+                    FROM submissions s
+                    LEFT JOIN gallery_logs g ON g.submission_id = s.id
+                    LEFT JOIN users u ON u.user_id = s.user_id
+                    LEFT JOIN users ru ON ru.user_id = g.recipient_user_id
+                    WHERE s.status IN ('deleted', 'rejected') OR g.id IS NOT NULL
+                    ORDER BY s.id DESC, g.sent_at DESC NULLS LAST, g.id DESC NULLS LAST
+                ) sub_hist
+                ORDER BY sort_key DESC, id DESC
                 LIMIT %s;
                 """,
                 (safe_lim,),
@@ -3096,9 +3076,6 @@ def build_send_media_menu_keyboard() -> InlineKeyboardMarkup:
 def build_gallery_history_menu_keyboard() -> InlineKeyboardMarkup:
     rows = [
         [
-            InlineKeyboardButton(text="Ana Gecmis (Tum Havuzlar)", callback_data="gal_hist:master"),
-        ],
-        [
             InlineKeyboardButton(text="Havuza Eklenenler", callback_data="gal_hist:added"),
             InlineKeyboardButton(text="Havuzdan Cikanlar", callback_data="gal_hist:removed"),
         ],
@@ -3469,45 +3446,6 @@ async def _send_user_gallery_history(bot: Bot, chat_id: int, user_id: int) -> No
         text="\n".join(lines)[:4000],
         parse_mode="HTML",
         reply_markup=with_back([], "menu:gallery"),
-    )
-
-
-async def _send_master_history(bot: Bot, chat_id: int) -> None:
-    totals, rows = await run_db(get_master_history_summary, 20)
-    lines = [
-        "<b>Ana Gecmis (Tum Havuzlar)</b>",
-        (
-            f"• Havuz Sayilari: Standart <b>{totals['standart']}</b> | "
-            f"VIP <b>{totals['vip']}</b> | Tribute <b>{totals['tribute']}</b> | "
-            f"Yorumcu <b>{totals['yorumcu']}</b> | Bekleyen <b>{totals['bekleyen']}</b>"
-        ),
-        "",
-    ]
-    if not rows:
-        lines.append("Kayitli gonderi bulunmuyor.")
-    else:
-        for sid, m_type, status, is_vip, is_trib, is_comm, uid, uname, cap, created_at in rows:
-            pools_lbl = []
-            if is_vip:
-                pools_lbl.append("VIP")
-            if is_trib:
-                pools_lbl.append("Tribute")
-            if is_comm:
-                pools_lbl.append("Yorumcu")
-            if not pools_lbl:
-                pools_lbl.append("Standart")
-            ts = created_at.strftime("%d.%m %H:%M") if hasattr(created_at, "strftime") else str(created_at)
-            who = f"@{uname}" if uname else str(uid)
-            short_cap = html.escape((cap or "-")[:28])
-            lines.append(
-                f"• <code>#{sid}</code> [{html.escape(m_type)}] ({'/'.join(pools_lbl)} / {html.escape(status)}) "
-                f"— {html.escape(who)} | {html.escape(ts)} | {short_cap}"
-            )
-    await bot.send_message(
-        chat_id=chat_id,
-        text="\n".join(lines)[:4000],
-        parse_mode="HTML",
-        reply_markup=with_back([], "apanel:gallery_hist"),
     )
 
 
@@ -4216,10 +4154,6 @@ async def _send_pool_history_items(bot: Bot, chat_id: int, hist_type: str, count
 
 
 async def _send_gallery_hist_by_count(bot: Bot, chat_id: int, hist_type: str, count: int, role_mode: str | None = None) -> None:
-    if hist_type == "master":
-        await _send_master_history(bot, chat_id)
-        return
-
     if hist_type in ("tribute", "commentator") and role_mode in ("yapan", "yaptiran"):
         await _send_role_delivery_history_items(bot, chat_id, hist_type, role_mode, count)
         return
@@ -4248,19 +4182,30 @@ async def _send_gallery_hist_by_count(bot: Bot, chat_id: int, hist_type: str, co
     else:
         rows = await run_db(get_removed_pool_photos, count)
         if not rows:
-            await bot.send_message(chat_id=chat_id, text="Havuzdan cikan icerik bulunamadi.", reply_markup=with_back([], "apanel:gallery_hist"))
+            await bot.send_message(
+                chat_id=chat_id,
+                text="Havuzdan cikan icerik bulunamadi.",
+                reply_markup=with_back([], "apanel:gallery_hist"),
+            )
             return
         await bot.send_message(chat_id=chat_id, text=f"Havuzdan Cikanlar ({len(rows)} kayit):")
-        for sub_id, file_id, caption, status, is_vip, o_uid, o_user, o_name, removed_time in rows:
-            ts = removed_time.strftime("%d.%m.%Y %H:%M") if hasattr(removed_time, "strftime") else str(removed_time)
-            owner_html = fmt_copyable_user(int(o_uid), o_user, o_name) if o_uid else "-"
+        for sub_id, m_type, file_id, caption, ev_status, is_vip, ref_uid, ref_user, ref_name, ev_time, _ in rows:
+            ts = ev_time.strftime("%d.%m.%Y %H:%M") if hasattr(ev_time, "strftime") else str(ev_time)
+            user_html = fmt_copyable_user(int(ref_uid), ref_user, ref_name) if ref_uid else "-"
+            status_lbl = "Kullaniciya Gitti" if ev_status == "sent_to_user" else str(ev_status)
             cap_html = (
-                f"<b>[Havuzdan Cikan] #{sub_id}</b> ({html.escape(str(status))}" + (" / VIP" if is_vip else "") + ")\n"
-                f"Ekleyen: {owner_html}\n"
-                f"Tarih: {html.escape(ts)}"
+                f"<b>[Havuzdan Cikan] #{sub_id}</b> [{html.escape(str(m_type))} / {html.escape(status_lbl)}]"
+                + (" / VIP" if is_vip else "")
+                + f"\nKisi: {user_html}\nTarih: {html.escape(ts)}"
                 + (f"\nNot: {html.escape(caption)}" if caption else "")
             )
-            await bot.send_photo(chat_id=chat_id, photo=file_id, caption=cap_html[:1024], parse_mode="HTML")
+            await _send_media_by_type(
+                bot=bot,
+                chat_id=chat_id,
+                media_type=m_type,
+                file_id=file_id,
+                caption=cap_html[:1024],
+            )
             await asyncio.sleep(0.25)
 
 
@@ -5449,8 +5394,7 @@ async def handle_all_callbacks(callback: CallbackQuery, bot: Bot) -> None:
         await callback.answer()
         if msg:
             await msg.edit_text(
-                f"Hedef Kullanici: <code>{t_uid}</code> | Odul: <b>+{fmt_pts(pts_val)} puan</b>\n"
-                f"Simdi verilecek gorevin aciklamasini/basligini yaz:",
+                f"Hedef: <code>{t_uid}</code> | Odul: <b>+{fmt_pts(pts_val)} puan</b>\nSimdi gorev aciklamasini / basligini yaz:",
                 parse_mode="HTML",
                 reply_markup=with_back([], "apanel:quest_menu"),
             )
@@ -5459,239 +5403,86 @@ async def handle_all_callbacks(callback: CallbackQuery, bot: Bot) -> None:
     if data.startswith("qrev:"):
         parts = data.split(":")
         if len(parts) < 3 or not parts[2].isdigit():
-            await callback.answer("Gecersiz gorev istegi.", show_alert=True)
+            await callback.answer("Gecersiz gorev onay istegi.", show_alert=True)
             return
         act, q_id = parts[1], int(parts[2])
-        ok, q_uid, q_title, q_pts = await run_db(resolve_user_quest, q_id, act == "app")
+        ok, q_uid, q_title, awarded_pts = await run_db(resolve_user_quest, q_id, act == "app")
         if not ok or not q_uid:
             await callback.answer("Gorev bulunamadi veya zaten sonuclanmis.", show_alert=True)
             return
-        note = f"\n\nDurum: {'ONAYLANDI (+' + fmt_pts(q_pts) + ' puan verildi)' if act == 'app' else 'REDDEDILDI (Gorev aktif tutuldu)'}"
+        note = f"\n\nDurum: {'ONAYLANDI (+' + fmt_pts(awarded_pts) + ' puan verildi)' if act == 'app' else 'REDDEDILDI (Gorev aktif tutuldu)'}"
         if msg and msg.text:
             try:
-                await msg.edit_text(f"{msg.text}{note}", parse_mode="HTML")
+                await msg.edit_text(msg.text + note)
             except Exception:
                 pass
         try:
             u_msg = (
-                f"Gorev #{q_id} ({q_title}) onaylandi ve +{fmt_pts(q_pts)} puan hesabina eklendi!"
+                f"Gorevin #{q_id} ({q_title}) onaylandi! +{fmt_pts(awarded_pts)} puan hesabina eklendi."
                 if act == "app"
-                else f"Gorev #{q_id} ({q_title}) su an onaylanmadi, gorev aktif kaldi."
+                else f"Gorevin #{q_id} ({q_title}) henuz onaylanmadi, gorevin aktif kaldi."
             )
             await bot.send_message(chat_id=q_uid, text=u_msg)
         except Exception:
             pass
-        await callback.answer("Gorev islendi.", show_alert=True)
-        return
-
-    if data == "menu:admin":
-        clear_pending_for_user(ADMIN_ID)
-        await callback.answer()
-        if msg:
-            await msg.edit_text("Admin Paneli:", reply_markup=build_admin_panel_keyboard())
-        return
-
-    if data == "apanel:stats":
-        await callback.answer()
-        txt = await _build_stats_html()
-        if msg:
-            await msg.edit_text(txt, parse_mode="HTML", reply_markup=with_back([], "menu:admin"))
-        return
-
-    if data == "apanel:refresh":
-        await callback.answer("Durum tazelendi.")
-        txt = await _build_stats_html()
-        if msg:
-            await msg.edit_text(txt, parse_mode="HTML", reply_markup=with_back([], "menu:admin"))
-        return
-
-    if data == "apanel:pending_media":
-        await callback.answer("Bekleyen icerikler yukleniyor...")
-        await _send_pending_media_batch(bot, chat_id)
-        return
-
-    if data == "apanel:pending_vip":
-        await callback.answer("Bekleyen VIP icerikler yukleniyor...")
-        await _send_pending_vip_batch(bot, chat_id)
-        return
-
-    if data == "apanel:pending_del":
-        await callback.answer("Bekleyen silmeler yukleniyor...")
-        await _send_pending_delete_batch(bot, chat_id)
-        return
-
-    if data == "apanel:arouse_list":
-        await callback.answer("Azdirici listesi yukleniyor...")
-        await _send_pending_arouse_to_admin(bot, chat_id)
-        return
-
-    if data == "apanel:users":
-        clear_pending_for_user(ADMIN_ID)
-        recent = await run_db(get_recent_users, 8)
-        await callback.answer()
-        if msg:
-            await msg.edit_text(
-                "Son kullanicilar (veya ID / @kullanici_adi ile ara):",
-                reply_markup=build_recent_users_keyboard(recent),
-            )
-        return
-
-    if data == "uact_lookup":
-        clear_pending_for_user(ADMIN_ID)
-        pending_admin_dm_lookup.add(ADMIN_ID)
-        await callback.answer()
-        if msg:
-            await msg.edit_text("Islem yapilacak kullanicinin ID veya @kullanici_adi bilgisini yaz:", reply_markup=with_back([], "apanel:users"))
-        return
-
-    if data.startswith("uact:"):
-        raw_tuid = data.split(":", 1)[1]
-        if not raw_tuid.lstrip("-").isdigit():
-            await callback.answer("Gecersiz kullanici.", show_alert=True)
-            return
-        t_uid = int(raw_tuid)
-        summary = await run_db(get_user_summary, t_uid)
-        if not summary:
-            await run_db(upsert_user, t_uid, None, None)
-            summary = await run_db(get_user_summary, t_uid)
-        await callback.answer()
-        if msg and summary:
-            await msg.edit_text(
-                _format_user_manage_text(summary),
-                parse_mode="HTML",
-                reply_markup=build_user_manage_keyboard(
-                    target_uid=t_uid,
-                    is_banned=summary[4],
-                    is_vip=summary[6],
-                    is_tribute=summary[7],
-                    is_commentator=summary[8],
-                ),
-            )
-        return
-
-    if data.startswith("umg:"):
-        parts = data.split(":")
-        if len(parts) < 3 or not parts[2].lstrip("-").isdigit():
-            await callback.answer("Gecersiz islem.", show_alert=True)
-            return
-        act = parts[1]
-        t_uid = int(parts[2])
-        if act == "dm":
-            await callback.answer()
-            await _start_admin_dm_session(bot, chat_id, t_uid)
-            return
-        if act == "ban":
-            await run_db(set_user_ban, t_uid, True)
-            await callback.answer("Kullanici yasaklandi.", show_alert=True)
-        elif act == "unban":
-            await run_db(set_user_ban, t_uid, False)
-            await callback.answer("Yasak kaldirildi.", show_alert=True)
-        elif act == "vip":
-            await run_db(set_user_vip, t_uid, True)
-            await callback.answer("Kullanici VIP yapildi.", show_alert=True)
-        elif act == "unvip":
-            await run_db(set_user_vip, t_uid, False)
-            await callback.answer("VIP uyelik alindi.", show_alert=True)
-        elif act == "trib_on":
-            await run_db(set_user_role_flag, t_uid, "tribute", True)
-            await callback.answer("Tribute yetkisi verildi.", show_alert=True)
-        elif act == "trib_off":
-            await run_db(set_user_role_flag, t_uid, "tribute", False)
-            await callback.answer("Tribute yetkisi alindi.", show_alert=True)
-        elif act == "comm_on":
-            await run_db(set_user_role_flag, t_uid, "commentator", True)
-            await callback.answer("Yorumcu yetkisi verildi.", show_alert=True)
-        elif act == "comm_off":
-            await run_db(set_user_role_flag, t_uid, "commentator", False)
-            await callback.answer("Yorumcu yetkisi alindi.", show_alert=True)
-        elif act == "padd" and len(parts) >= 4:
-            val = _parse_float(parts[3])
-            if val is not None:
-                await run_db(adjust_user_points, t_uid, val)
-                await callback.answer(f"+{fmt_pts(val)} puan eklendi.", show_alert=True)
-        elif act == "psub" and len(parts) >= 4:
-            val = _parse_float(parts[3])
-            if val is not None:
-                await run_db(adjust_user_points, t_uid, -val)
-                await callback.answer(f"-{fmt_pts(val)} puan dusuldu.", show_alert=True)
-
-        summary = await run_db(get_user_summary, t_uid)
-        if msg and summary:
-            try:
-                await msg.edit_text(
-                    _format_user_manage_text(summary),
-                    parse_mode="HTML",
-                    reply_markup=build_user_manage_keyboard(
-                        target_uid=t_uid,
-                        is_banned=summary[4],
-                        is_vip=summary[6],
-                        is_tribute=summary[7],
-                        is_commentator=summary[8],
-                    ),
-                )
-            except Exception:
-                pass
+        await callback.answer("Gorev bildirimi islendi.", show_alert=True)
         return
 
     if data == "apanel:banned_list":
-        clear_pending_for_user(ADMIN_ID)
         await callback.answer()
         await _send_banned_users_screen(bot, chat_id, page=0, edit_msg=msg)
         return
 
     if data.startswith("ban_page:"):
         raw_p = data.split(":", 1)[1]
-        page = int(raw_p) if raw_p.isdigit() else 0
+        p_num = int(raw_p) if raw_p.isdigit() else 0
         await callback.answer()
-        await _send_banned_users_screen(bot, chat_id, page=page, edit_msg=msg)
+        await _send_banned_users_screen(bot, chat_id, page=p_num, edit_msg=msg)
         return
 
     if data.startswith("unban_user:"):
         parts = data.split(":")
         if len(parts) < 2 or not parts[1].lstrip("-").isdigit():
-            await callback.answer("Gecersiz kullanici.", show_alert=True)
+            await callback.answer("Gecersiz kullanici ID.", show_alert=True)
             return
-        t_uid = int(parts[1])
-        page = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else 0
-        await run_db(set_user_ban, t_uid, False)
-        await callback.answer(f"Kullanici {t_uid} yasagi kaldirildi.", show_alert=True)
-        await _send_banned_users_screen(bot, chat_id, page=page, edit_msg=msg)
+        target_uid = int(parts[1])
+        page_num = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else 0
+        await run_db(set_user_ban, target_uid, False)
+        await callback.answer(f"{target_uid} yasagi kaldirildi.", show_alert=True)
+        await _send_banned_users_screen(bot, chat_id, page=page_num, edit_msg=msg)
         return
 
     if data == "apanel:gallery_hist":
         clear_pending_for_user(ADMIN_ID)
         await callback.answer()
         if msg:
-            await msg.edit_text("Galeri Gecmisi Menusu:", reply_markup=build_gallery_history_menu_keyboard())
+            await msg.edit_text("Galeri Gecmisi kategorisini sec:", reply_markup=build_gallery_history_menu_keyboard())
         return
 
     if data.startswith("gal_hist:"):
-        h_type = data.split(":", 1)[1]
+        hist_type = data.split(":", 1)[1]
         clear_pending_for_user(ADMIN_ID)
-        if h_type == "master":
-            await callback.answer()
-            await _send_master_history(bot, chat_id)
-            return
-        if h_type in ("tribute", "commentator"):
-            pool_lbl = "Tribute Havuzu" if h_type == "tribute" else "Yorumcu Havuzu"
+        if hist_type in ("tribute", "commentator"):
+            pending_gallery_hist_type[ADMIN_ID] = hist_type
+            label = "Tribute Havuzu" if hist_type == "tribute" else "Yorumcu Havuzu"
             await callback.answer()
             if msg:
                 await msg.edit_text(
-                    f"<b>{pool_lbl} Gecmisi</b>\nHangi tarafa ait gecmisi gormek istersin?",
+                    f"<b>{label} Gecmisi</b>\nKimden gelen kayitlari gormek istersin?",
                     parse_mode="HTML",
-                    reply_markup=build_pool_history_role_keyboard(h_type),
+                    reply_markup=build_pool_history_role_keyboard(hist_type),
                 )
             return
-        pending_gallery_hist_type[ADMIN_ID] = h_type
+        pending_gallery_hist_type[ADMIN_ID] = hist_type
         pending_gallery_hist_count_admin.add(ADMIN_ID)
         await callback.answer()
         if msg:
-            await msg.edit_text("Kac adet kayit gosterilsin? (1-50 arasi sayi yaz):", reply_markup=with_back([], "apanel:gallery_hist"))
+            await msg.edit_text("Kac adet kayit gormek istiyorsun? (1-50 arasi sayi yaz)", reply_markup=with_back([], "apanel:gallery_hist"))
         return
 
     if data.startswith("pool_hist_role:"):
         parts = data.split(":")
-        if len(parts) < 3 or parts[1] not in ("tribute", "commentator") or parts[2] not in ("yapan", "yaptiran"):
+        if len(parts) < 3:
             await callback.answer("Gecersiz secim.", show_alert=True)
             return
         pool_type, role_mode = parts[1], parts[2]
@@ -5699,11 +5490,12 @@ async def handle_all_callbacks(callback: CallbackQuery, bot: Bot) -> None:
         pending_gallery_hist_type[ADMIN_ID] = pool_type
         pending_gallery_hist_sub_mode[ADMIN_ID] = role_mode
         pending_gallery_hist_count_admin.add(ADMIN_ID)
+        pool_lbl = "Tribute Havuzu" if pool_type == "tribute" else "Yorumcu Havuzu"
         role_lbl = "Yapan" if role_mode == "yapan" else "Yaptiran"
         await callback.answer()
         if msg:
             await msg.edit_text(
-                f"<b>{role_lbl}</b> gecmisi icin kac adet kayit gosterilsin? (1-50 arasi sayi yaz):",
+                f"<b>{pool_lbl} — {role_lbl}</b> secildi.\nKac adet kayit gormek istiyorsun? (1-50 arasi sayi yaz)",
                 parse_mode="HTML",
                 reply_markup=with_back([], "apanel:gallery_hist"),
             )
@@ -5725,7 +5517,6 @@ async def handle_all_callbacks(callback: CallbackQuery, bot: Bot) -> None:
 
     if data.startswith("rand_dist:"):
         act = data.split(":", 1)[1]
-        clear_pending_for_user(ADMIN_ID)
         if act == "start":
             await run_db(set_random_dist_running, True)
             await callback.answer("Random dagitim baslatildi.", show_alert=True)
@@ -5737,30 +5528,206 @@ async def handle_all_callbacks(callback: CallbackQuery, bot: Bot) -> None:
             await _send_random_dist_menu(bot, chat_id, edit_msg=msg)
             return
         if act == "set_min":
+            clear_pending_for_user(ADMIN_ID)
             pending_rand_interval_admin.add(ADMIN_ID)
             await callback.answer()
             if msg:
-                await msg.edit_text("Kac dakikada bir dagitim yapilsin? (1-1440 arasi sayi yaz):", reply_markup=with_back([], "apanel:random_dist"))
+                await msg.edit_text("Kac dakikada bir gonderilsin? (1-1440 arasi sayi yaz):", reply_markup=with_back([], "apanel:random_dist"))
             return
         if act == "set_count":
+            clear_pending_for_user(ADMIN_ID)
             pending_rand_count_admin.add(ADMIN_ID)
             await callback.answer()
             if msg:
-                await msg.edit_text("Her turda kac kisiye gonderilsin? (1-50 arasi sayi yaz):", reply_markup=with_back([], "apanel:random_dist"))
+                await msg.edit_text("Her seferinde kac kisiye gonderilsin? (1-50 arasi sayi yaz):", reply_markup=with_back([], "apanel:random_dist"))
+            return
+
+    if data == "menu:admin":
+        clear_pending_for_user(uid)
+        await callback.answer()
+        txt = await _build_stats_html()
+        if msg:
+            await msg.edit_text(txt, parse_mode="HTML", reply_markup=build_admin_panel_keyboard())
+        return
+
+    if data in ("apanel:stats", "apanel:refresh"):
+        await callback.answer("Guncellendi.")
+        txt = await _build_stats_html()
+        if msg:
+            try:
+                await msg.edit_text(txt, parse_mode="HTML", reply_markup=build_admin_panel_keyboard())
+            except Exception:
+                pass
+        return
+
+    if data == "apanel:pending_media":
+        await callback.answer("Yukleniyor...")
+        await _send_pending_media_batch(bot, chat_id)
+        return
+
+    if data == "apanel:pending_vip":
+        await callback.answer("VIP bekleyenler yukleniyor...")
+        await _send_pending_vip_batch(bot, chat_id)
+        return
+
+    if data == "apanel:pending_del":
+        await callback.answer("Yukleniyor...")
+        await _send_pending_delete_batch(bot, chat_id)
+        return
+
+    if data == "apanel:arouse_list":
+        await callback.answer("Yukleniyor...")
+        await _send_pending_arouse_to_admin(bot, chat_id)
+        return
+
+    if data == "apanel:users":
+        clear_pending_for_user(ADMIN_ID)
+        recent = await run_db(get_recent_users, 8)
+        await callback.answer()
+        if msg:
+            await msg.edit_text("Son kullanicilar (veya ID / @kullanici_adi ile ara):", reply_markup=build_recent_users_keyboard(recent))
+        return
+
+    if data == "uact_lookup":
+        clear_pending_for_user(ADMIN_ID)
+        pending_admin_dm_lookup.add(ADMIN_ID)
+        await callback.answer()
+        if msg:
+            await msg.edit_text("Islem yapilacak kullanicinin ID veya @kullanici_adi bilgisini yaz:", reply_markup=with_back([], "apanel:users"))
+        return
+
+    if data.startswith("uact:"):
+        raw_tuid = data.split(":", 1)[1]
+        if not raw_tuid.lstrip("-").isdigit():
+            await callback.answer("Gecersiz ID.", show_alert=True)
+            return
+        t_uid = int(raw_tuid)
+        summary = await run_db(get_user_summary, t_uid)
+        await callback.answer()
+        if msg:
+            if not summary:
+                await msg.edit_text(
+                    f"Kullanici <code>{t_uid}</code> kaydi bulunamadi.",
+                    parse_mode="HTML",
+                    reply_markup=with_back([], "apanel:users"),
+                )
+            else:
+                await msg.edit_text(
+                    _format_user_manage_text(summary),
+                    parse_mode="HTML",
+                    reply_markup=build_user_manage_keyboard(
+                        t_uid,
+                        bool(summary[4]),
+                        bool(summary[6]),
+                        bool(summary[7]),
+                        bool(summary[8]),
+                    ),
+                )
+        return
+
+    if data.startswith("umg:"):
+        parts = data.split(":")
+        act = parts[1] if len(parts) > 1 else ""
+        if act == "dm" and len(parts) >= 3 and parts[2].lstrip("-").isdigit():
+            t_uid = int(parts[2])
+            await callback.answer()
+            await _start_admin_dm_session(bot, chat_id, t_uid)
+            return
+        if act in ("ban", "unban") and len(parts) >= 3 and parts[2].lstrip("-").isdigit():
+            t_uid = int(parts[2])
+            if act == "ban" and is_admin_user(t_uid):
+                await callback.answer("Admin yasaklanamaz.", show_alert=True)
+                return
+            await run_db(set_user_ban, t_uid, act == "ban")
+            summary = await run_db(get_user_summary, t_uid)
+            await callback.answer("Guncellendi.", show_alert=True)
+            if msg and summary:
+                await msg.edit_text(
+                    _format_user_manage_text(summary),
+                    parse_mode="HTML",
+                    reply_markup=build_user_manage_keyboard(
+                        t_uid,
+                        bool(summary[4]),
+                        bool(summary[6]),
+                        bool(summary[7]),
+                        bool(summary[8]),
+                    ),
+                )
+            return
+        if act in ("vip", "unvip") and len(parts) >= 3 and parts[2].lstrip("-").isdigit():
+            t_uid = int(parts[2])
+            await run_db(set_user_vip, t_uid, act == "vip")
+            summary = await run_db(get_user_summary, t_uid)
+            await callback.answer("VIP durumu guncellendi.", show_alert=True)
+            if msg and summary:
+                await msg.edit_text(
+                    _format_user_manage_text(summary),
+                    parse_mode="HTML",
+                    reply_markup=build_user_manage_keyboard(
+                        t_uid,
+                        bool(summary[4]),
+                        bool(summary[6]),
+                        bool(summary[7]),
+                        bool(summary[8]),
+                    ),
+                )
+            return
+        if act in ("trib_on", "trib_off", "comm_on", "comm_off") and len(parts) >= 3 and parts[2].lstrip("-").isdigit():
+            t_uid = int(parts[2])
+            role = "tribute" if act.startswith("trib_") else "commentator"
+            enabled = act.endswith("_on")
+            await run_db(set_user_role_flag, t_uid, role, enabled)
+            summary = await run_db(get_user_summary, t_uid)
+            await callback.answer("Yetki guncellendi.", show_alert=True)
+            if msg and summary:
+                await msg.edit_text(
+                    _format_user_manage_text(summary),
+                    parse_mode="HTML",
+                    reply_markup=build_user_manage_keyboard(
+                        t_uid,
+                        bool(summary[4]),
+                        bool(summary[6]),
+                        bool(summary[7]),
+                        bool(summary[8]),
+                    ),
+                )
+            return
+        if act in ("padd", "psub") and len(parts) >= 4 and parts[2].lstrip("-").isdigit():
+            t_uid = int(parts[2])
+            amt = _parse_float(parts[3])
+            if amt is None:
+                await callback.answer("Gecersiz puan.", show_alert=True)
+                return
+            delta = amt if act == "padd" else -amt
+            await run_db(adjust_user_points, t_uid, delta)
+            summary = await run_db(get_user_summary, t_uid)
+            await callback.answer("Puan guncellendi.", show_alert=True)
+            if msg and summary:
+                await msg.edit_text(
+                    _format_user_manage_text(summary),
+                    parse_mode="HTML",
+                    reply_markup=build_user_manage_keyboard(
+                        t_uid,
+                        bool(summary[4]),
+                        bool(summary[6]),
+                        bool(summary[7]),
+                        bool(summary[8]),
+                    ),
+                )
             return
 
     if data == "apanel:gift_menu":
-        await callback.answer(f"{GIFT_BATCH_SIZE} yeni hediye foto hazirlaniyor...")
+        await callback.answer("6 yeni hediye hazirlaniyor...")
         await _send_gift_batch_6(bot, chat_id)
         return
 
     if data.startswith("giftnow:"):
         raw_sid = data.split(":", 1)[1]
         if not raw_sid.isdigit():
-            await callback.answer("Gecersiz foto.", show_alert=True)
+            await callback.answer("Gecersiz ID.", show_alert=True)
             return
         await callback.answer("Tum uyelere hediye gonderiliyor...")
-        await gift_photo_to_all_users(bot, chat_id, int(raw_sid), custom_note=None)
+        await gift_photo_to_all_users(bot, chat_id, int(raw_sid), None)
         return
 
     if data.startswith("giftask:"):
@@ -5768,16 +5735,15 @@ async def handle_all_callbacks(callback: CallbackQuery, bot: Bot) -> None:
         if len(parts) < 3 or not parts[2].isdigit():
             await callback.answer("Gecersiz istek.", show_alert=True)
             return
-        act, sub_id = parts[1], int(parts[2])
-        if act == "skip":
-            await callback.answer("Tum uyelere gonderiliyor...")
-            await gift_photo_to_all_users(bot, chat_id, sub_id, custom_note=None)
+        sub_id = int(parts[2])
+        if parts[1] == "write":
+            clear_pending_for_user(ADMIN_ID)
+            pending_admin_gift_note_sub[ADMIN_ID] = sub_id
+            await callback.answer()
+            await bot.send_message(chat_id=chat_id, text=f"#{sub_id} hediye mesajini yaz:", reply_markup=with_back([], "menu:admin"))
             return
-        clear_pending_for_user(ADMIN_ID)
-        pending_admin_gift_note_sub[ADMIN_ID] = sub_id
-        await callback.answer()
-        if msg:
-            await msg.edit_text(f"#{sub_id} ile birlikte gonderilecek mesaji yaz:", reply_markup=with_back([], "menu:admin"))
+        await callback.answer("Gonderiliyor...")
+        await gift_photo_to_all_users(bot, chat_id, sub_id, None)
         return
 
     if data == "apanel:goal_menu":
@@ -5786,211 +5752,178 @@ async def handle_all_callbacks(callback: CallbackQuery, bot: Bot) -> None:
         cur_goal = await run_db(get_gallery_goal)
         await callback.answer()
         if msg:
-            await msg.edit_text(f"Mevcut galeri hedefi: {cur_goal}\nYeni hedef sayisini yaz:", reply_markup=with_back([], "menu:admin"))
+            await msg.edit_text(f"Mevcut hedef: {cur_goal}. Yeni hedef sayi yaz:", reply_markup=with_back([], "menu:admin"))
         return
 
     if data == "apanel:sys_menu":
-        clear_pending_for_user(ADMIN_ID)
         await callback.answer()
         if msg:
-            await msg.edit_text("Duyuru Menusu:", reply_markup=build_broadcast_menu_keyboard())
+            await msg.edit_text("Duyuru sec:", reply_markup=build_broadcast_menu_keyboard())
         return
 
     if data.startswith("bcast:"):
-        key = data.split(":", 1)[1]
-        if key == "custom":
+        b_key = data.split(":", 1)[1]
+        if b_key == "custom":
             clear_pending_for_user(ADMIN_ID)
             pending_admin_broadcast.add(ADMIN_ID)
             await callback.answer()
             if msg:
-                await msg.edit_text("Tum kullanicilara gonderilecek duyuru metnini yaz:", reply_markup=with_back([], "apanel:sys_menu"))
+                await msg.edit_text("Duyuru metnini yaz:", reply_markup=with_back([], "menu:admin"))
             return
-        preset_txt = QUICK_ANNOUNCEMENTS.get(key)
-        if not preset_txt:
-            await callback.answer("Gecersiz duyuru.", show_alert=True)
-            return
-        await callback.answer("Duyuru gonderiliyor...")
-        await broadcast_text_to_all(bot, chat_id, preset_txt)
+        txt = QUICK_ANNOUNCEMENTS.get(b_key)
+        if txt:
+            await callback.answer("Duyuru gonderiliyor...")
+            await broadcast_text_to_all(bot, chat_id, txt)
         return
 
     if data == "apanel:reset_ask":
         await callback.answer()
         if msg:
-            await msg.edit_text("Tum puanlar ve seriler sifirlansin mi?", reply_markup=build_reset_confirm_keyboard())
+            await msg.edit_text("Tum kullanicilarin puanlari sifirlansin mi?", reply_markup=build_reset_confirm_keyboard())
         return
 
     if data == "apanel:reset_yes":
         cnt = await run_db(reset_all_points)
-        await callback.answer("Puanlar sifirlandi.", show_alert=True)
+        await callback.answer("Sifirlandi.", show_alert=True)
         if msg:
-            await msg.edit_text(f"{cnt} kullanicinin puani ve serisi sifirlandi.", reply_markup=with_back([], "menu:admin"))
+            await msg.edit_text(f"Sifirlandi ({cnt} kullanici).", reply_markup=with_back([], "menu:admin"))
         return
 
     if data == "apanel:reset_no":
         await callback.answer("Iptal edildi.")
         if msg:
-            await msg.edit_text("Admin Paneli:", reply_markup=build_admin_panel_keyboard())
+            await msg.edit_text("Iptal edildi.", reply_markup=with_back([], "menu:admin"))
         return
 
     if data.startswith("who:"):
         raw_sid = data.split(":", 1)[1]
         if not raw_sid.isdigit():
-            await callback.answer("Gecersiz gonderi.", show_alert=True)
+            await callback.answer("Gecersiz ID.", show_alert=True)
             return
         info = await run_db(get_submission_owner_info, int(raw_sid))
         if not info:
             await callback.answer("Kayit bulunamadi.", show_alert=True)
             return
-        _, o_uid, o_user, o_name, m_type, st, _, _, created_at, is_vip = info
+        s_id, o_uid, o_user, o_name, m_type, st, cap, _, created_at, is_vip = info
         ts = created_at.strftime("%d.%m.%Y %H:%M") if hasattr(created_at, "strftime") else str(created_at)
         await callback.answer()
         await bot.send_message(
             chat_id=chat_id,
             text=(
-                f"Gonderi #{raw_sid} Sahibi:\n"
-                f"{fmt_copyable_user(int(o_uid), o_user, o_name)}\n"
-                f"Tur: {m_type} | Durum: {st} | VIP: {'Evet' if is_vip else 'Hayir'} | Tarih: {ts}"
+                f"<b>Gonderi #{s_id}</b> [{m_type} / {st}" + (" / VIP" if is_vip else "") + "]\n"
+                f"Sahibi: {fmt_copyable_user(int(o_uid), o_user, o_name)}\n"
+                f"Tarih: {html.escape(ts)}\nNot: {html.escape(cap or '-')}"
             ),
             parse_mode="HTML",
+            reply_markup=with_back([], "menu:admin"),
         )
         return
 
     if data.startswith("banu:"):
         raw_tuid = data.split(":", 1)[1]
         if not raw_tuid.lstrip("-").isdigit():
-            await callback.answer("Gecersiz kullanici.", show_alert=True)
+            await callback.answer("Gecersiz ID.", show_alert=True)
             return
         t_uid = int(raw_tuid)
         if is_admin_user(t_uid):
             await callback.answer("Admin yasaklanamaz.", show_alert=True)
             return
         await run_db(set_user_ban, t_uid, True)
-        await callback.answer(f"Kullanici {t_uid} yasaklandi.", show_alert=True)
+        await callback.answer(f"{t_uid} yasaklandi.", show_alert=True)
         return
 
-    if data.startswith(("approve:", "approve_vip:", "approve_tribute:", "approve_commentator:", "reject:")):
+    if data.startswith(("approve:", "approve_vip:", "approve_tribute:", "approve_commentator:")):
         parts = data.split(":")
-        action = parts[0]
-        if len(parts) < 2 or not parts[1].isdigit():
-            await callback.answer("Gecersiz islem.", show_alert=True)
+        if len(parts) < 3 or not parts[1].isdigit():
+            await callback.answer("Gecersiz onay istegi.", show_alert=True)
             return
-        sub_id = int(parts[1])
-        custom_pts = _parse_float(parts[2]) if len(parts) >= 3 else None
+        mode_prefix, sub_id = parts[0], int(parts[1])
+        c_pts = _parse_float(parts[2])
 
-        if action == "reject":
-            ok, target_user_id = await run_db(reject_submission, sub_id)
+        if mode_prefix == "approve_tribute":
+            ok, t_uid = await run_db(approve_to_tribute_pool, sub_id, c_pts if c_pts is not None else TRIBUTE_REWARD_POINTS)
             if not ok:
                 await callback.answer("Bu gonderi zaten islenmis.", show_alert=True)
                 return
             if msg:
                 try:
-                    await msg.edit_caption(caption=((msg.caption or "") + "\n\nDurum: REDDEDILDI")[:1024], reply_markup=None)
+                    await msg.edit_caption(caption=((msg.caption or "") + f"\n\nDurum: TRIBUTE HAVUZUNA ALINDI (+{fmt_pts(c_pts or TRIBUTE_REWARD_POINTS)}p)")[:1024], reply_markup=None)
                 except Exception:
                     pass
-            if target_user_id:
+            if t_uid:
                 try:
-                    await bot.send_message(chat_id=target_user_id, text=f"Gonderin #{sub_id} onaylanmadi.")
+                    await bot.send_message(chat_id=t_uid, text=f"Gonderin #{sub_id} onaylandi ve Tribute Havuzuna alindi! +{fmt_pts(c_pts or TRIBUTE_REWARD_POINTS)} puan eklendi.")
                 except Exception:
                     pass
-            await callback.answer("Reddedildi.")
+            await callback.answer("Tribute havuzuna alindi.", show_alert=True)
             return
 
-        if action == "approve_tribute":
-            ok, target_user_id = await run_db(approve_to_tribute_pool, sub_id, custom_pts if custom_pts is not None else TRIBUTE_REWARD_POINTS)
+        if mode_prefix == "approve_commentator":
+            ok, c_uid = await run_db(approve_to_commentator_pool, sub_id, c_pts if c_pts is not None else COMMENTATOR_REWARD_POINTS)
             if not ok:
-                await callback.answer("Bu gonderi zaten islenmis veya bekleyen degil.", show_alert=True)
+                await callback.answer("Bu gonderi zaten islenmis.", show_alert=True)
                 return
             if msg:
                 try:
-                    await msg.edit_caption(caption=((msg.caption or "") + "\n\nDurum: TRIBUTE HAVUZUNA ALINDI")[:1024], reply_markup=None)
+                    await msg.edit_caption(caption=((msg.caption or "") + f"\n\nDurum: YORUMCU HAVUZUNA ALINDI (+{fmt_pts(c_pts or COMMENTATOR_REWARD_POINTS)}p)")[:1024], reply_markup=None)
                 except Exception:
                     pass
-            if target_user_id:
+            if c_uid:
                 try:
-                    await bot.send_message(
-                        chat_id=target_user_id,
-                        text=f"Tribute havuzu gonderin #{sub_id} onaylandi ve +{fmt_pts(custom_pts if custom_pts is not None else TRIBUTE_REWARD_POINTS)} puan eklendi!",
-                    )
+                    await bot.send_message(chat_id=c_uid, text=f"Gonderin #{sub_id} onaylandi ve Yorumcu Havuzuna alindi! +{fmt_pts(c_pts or COMMENTATOR_REWARD_POINTS)} puan eklendi.")
                 except Exception:
                     pass
-            await callback.answer("Tribute havuzuna eklendi.")
+            await callback.answer("Yorumcu havuzuna alindi.", show_alert=True)
             return
 
-        if action == "approve_commentator":
-            ok, target_user_id = await run_db(approve_to_commentator_pool, sub_id, custom_pts if custom_pts is not None else COMMENTATOR_REWARD_POINTS)
-            if not ok:
-                await callback.answer("Bu gonderi zaten islenmis veya bekleyen degil.", show_alert=True)
-                return
-            if msg:
-                try:
-                    await msg.edit_caption(caption=((msg.caption or "") + "\n\nDurum: YORUMCU HAVUZUNA ALINDI")[:1024], reply_markup=None)
-                except Exception:
-                    pass
-            if target_user_id:
-                try:
-                    await bot.send_message(
-                        chat_id=target_user_id,
-                        text=f"Yorumcu havuzu gonderin #{sub_id} onaylandi ve +{fmt_pts(custom_pts if custom_pts is not None else COMMENTATOR_REWARD_POINTS)} puan eklendi!",
-                    )
-                except Exception:
-                    pass
-            await callback.answer("Yorumcu havuzuna eklendi.")
-            return
-
-        is_vip_pool = action == "approve_vip"
-        ok, target_user_id, media_type, file_id, caption, reward = await run_db(
-            approve_submission_and_get_media, sub_id, custom_pts, is_vip_pool
-        )
+        is_vip = mode_prefix == "approve_vip"
+        ok, t_uid, m_type, f_id, cap, reward = await run_db(approve_submission_and_get_media, sub_id, c_pts, is_vip)
         if not ok:
             await callback.answer("Bu gonderi zaten islenmis.", show_alert=True)
             return
-
-        pool_note = "VIP HAVUZA EKLENDI" if is_vip_pool else "ONAYLANDI"
+        pool_lbl = "VIP HAVUZ" if is_vip else "STANDART HAVUZ"
         if msg:
             try:
-                await msg.edit_caption(caption=((msg.caption or "") + f"\n\nDurum: {pool_note} (+{fmt_pts(reward)})")[:1024], reply_markup=None)
+                await msg.edit_caption(caption=((msg.caption or "") + f"\n\nDurum: ONAYLANDI [{pool_lbl}] (+{fmt_pts(reward)}p)")[:1024], reply_markup=None)
             except Exception:
                 pass
-        if not is_vip_pool:
-            await publish_to_channel(bot, sub_id, media_type, file_id, caption)
-        if target_user_id:
+        if not is_vip:
+            await publish_to_channel(bot, sub_id, m_type, f_id, cap)
+        if t_uid:
             try:
-                hedef_metin = "VIP havuza" if is_vip_pool else "galeriye"
-                await bot.send_message(
-                    chat_id=target_user_id,
-                    text=f"Gonderin #{sub_id} {hedef_metin} eklendi ve +{fmt_pts(reward)} puan kazandin!",
-                )
+                await bot.send_message(chat_id=t_uid, text=f"Gonderin #{sub_id} [{pool_lbl}] onaylandi! +{fmt_pts(reward)} puan eklendi.")
             except Exception:
                 pass
-        await callback.answer(f"{pool_note} (+{fmt_pts(reward)} puan).")
+        await callback.answer(f"Onaylandi ({pool_lbl}).", show_alert=True)
         return
 
     if data.startswith("vip_app:"):
         parts = data.split(":")
         if len(parts) < 3 or not parts[1].isdigit() or not parts[2].isdigit():
-            await callback.answer("Gecersiz VIP onay istegi.", show_alert=True)
+            await callback.answer("Gecersiz VIP puan istegi.", show_alert=True)
             return
-        sub_id, pts_val = int(parts[1]), int(parts[2])
-        ok, target_uid, _, _, _ = await run_db(approve_vip_submission_with_score, sub_id, pts_val)
-        if not ok or not target_uid:
+        sub_id, score_pts = int(parts[1]), int(parts[2])
+        ok, t_uid, _, _, _ = await run_db(approve_vip_submission_with_score, sub_id, score_pts)
+        if not ok:
             await callback.answer("VIP gonderi bulunamadi veya zaten islenmis.", show_alert=True)
             return
         if msg:
             try:
                 await msg.edit_caption(
-                    caption=((msg.caption or "") + f"\n\nDurum: VIP HAVUZA ALINDI (+{pts_val} puan)")[:1024],
+                    caption=((msg.caption or "") + f"\n\nDurum: VIP HAVUZA ALINDI (+{score_pts} puan verildi)")[:1024],
                     reply_markup=None,
                 )
             except Exception:
                 pass
-        try:
-            await bot.send_message(
-                chat_id=target_uid,
-                text=f"VIP medyan #{sub_id} VIP havuzuna alindi ve +{pts_val} puan kazandin!",
-            )
-        except Exception:
-            pass
-        await callback.answer(f"VIP havuza alindi (+{pts_val}p).")
+        if t_uid:
+            try:
+                await bot.send_message(
+                    chat_id=t_uid,
+                    text=f"VIP medyan #{sub_id} onaylandi ve VIP havuza alindi! +{score_pts} puan eklendi.",
+                )
+            except Exception:
+                pass
+        await callback.answer(f"VIP havuza alindi (+{score_pts}p).", show_alert=True)
         return
 
     if data.startswith("vip_rej:"):
@@ -5999,45 +5932,89 @@ async def handle_all_callbacks(callback: CallbackQuery, bot: Bot) -> None:
             await callback.answer("Gecersiz VIP red istegi.", show_alert=True)
             return
         sub_id = int(raw_sid)
-        ok, target_uid, m_type, f_id, cap = await run_db(reject_vip_to_normal_pending, sub_id)
+        ok, t_uid, m_type, f_id, cap = await run_db(reject_vip_to_normal_pending, sub_id)
         if not ok:
             await callback.answer("VIP gonderi bulunamadi veya zaten islenmis.", show_alert=True)
             return
         if msg:
             try:
                 await msg.edit_caption(
-                    caption=((msg.caption or "") + "\n\nDurum: VIP REDDEDILDI -> NORMAL ONAYA AKTARILDI")[:1024],
+                    caption=((msg.caption or "") + "\n\nDurum: VIP REDDEDILDI -> NORMAL ONAY SIRASINA AKTARILDI")[:1024],
                     reply_markup=None,
                 )
             except Exception:
                 pass
         try:
-            u_row = await run_db(get_user_summary, int(target_uid)) if target_uid else None
-            u_lbl = fmt_copyable_user(int(target_uid), u_row[1] if u_row else None, u_row[2] if u_row else None) if target_uid else "-"
             norm_cap = (
-                f"<b>Normal Onay Bekleyen #{sub_id}</b> [{m_type}] (VIP'ten aktarildi)\n"
-                f"Gonderen: {u_lbl}\n"
+                f"<b>VIP'ten Aktarilan Gonderi #{sub_id}</b> [{m_type}]\n"
+                f"Gonderen ID: <code>{t_uid}</code>\n"
                 f"Not: {html.escape(cap or '-')}"
             )
             await _send_media_by_type(
                 bot,
                 ADMIN_ID,
-                m_type,
+                m_type or "photo",
                 f_id or "",
                 norm_cap[:1024],
-                reply_markup=build_moderation_keyboard(sub_id, m_type or "photo", owner_user_id=target_uid),
+                reply_markup=build_moderation_keyboard(sub_id, m_type or "photo", owner_user_id=t_uid),
             )
         except Exception:
             pass
-        if target_uid:
+        if t_uid:
             try:
                 await bot.send_message(
-                    chat_id=target_uid,
-                    text=f"VIP medyan #{sub_id} VIP havuzuna secilmedi ancak normal onay sirasina aktarildi.",
+                    chat_id=t_uid,
+                    text=f"VIP medyan #{sub_id} VIP havuz icin secilmedi; normal onay sirasina aktarildi.",
                 )
             except Exception:
                 pass
-        await callback.answer("Normal onay sirasina aktarildi.")
+        await callback.answer("Normal onay sirasina aktarildi.", show_alert=True)
+        return
+
+    if data.startswith("reject:"):
+        raw_sid = data.split(":", 1)[1]
+        if not raw_sid.isdigit():
+            await callback.answer("Gecersiz red istegi.", show_alert=True)
+            return
+        sub_id = int(raw_sid)
+        ok, t_uid = await run_db(reject_submission, sub_id)
+        if not ok:
+            await callback.answer("Bu gonderi zaten islenmis.", show_alert=True)
+            return
+        if msg:
+            try:
+                await msg.edit_caption(caption=((msg.caption or "") + "\n\nDurum: REDDEDILDI")[:1024], reply_markup=None)
+            except Exception:
+                pass
+        if t_uid:
+            try:
+                await bot.send_message(chat_id=t_uid, text=f"Gonderin #{sub_id} onaylanmadi.")
+            except Exception:
+                pass
+        await callback.answer("Reddedildi.", show_alert=True)
+        return
+
+    if data.startswith(("delapprove:", "delreject:")):
+        parts = data.split(":")
+        if len(parts) < 2 or not parts[1].isdigit():
+            await callback.answer("Gecersiz silme istegi.", show_alert=True)
+            return
+        act, req_id = parts[0], int(parts[1])
+        ok, status_msg, sub_id, req_uid = await run_db(resolve_delete_request, req_id, act == "delapprove")
+        if ok and act == "delapprove" and sub_id is not None:
+            deleted_cnt = await purge_submission_everywhere(bot, sub_id)
+            status_msg = f"{status_msg} ({deleted_cnt} mesaj kaldirildi)"
+        if msg:
+            try:
+                await msg.edit_caption(caption=((msg.caption or "") + f"\n\n{status_msg}")[:1024], reply_markup=None)
+            except Exception:
+                pass
+        if req_uid:
+            try:
+                await bot.send_message(chat_id=req_uid, text=f"Silme talebin #{req_id}: {status_msg}")
+            except Exception:
+                pass
+        await callback.answer("Islendi.", show_alert=True)
         return
 
     if data.startswith("averdict:"):
@@ -6046,88 +6023,256 @@ async def handle_all_callbacks(callback: CallbackQuery, bot: Bot) -> None:
             await callback.answer("Gecersiz degerlendirme.", show_alert=True)
             return
         game_sub_id, verdict = int(parts[1]), parts[2]
-        claimed, target_uid, m_type, f_id = await run_db(claim_game_submission_verdict, game_sub_id, verdict)
-        if not claimed or not target_uid:
+        claimed, p_uid, _, _ = await run_db(claim_game_submission_verdict, game_sub_id, verdict)
+        if not claimed or not p_uid:
             await callback.answer("Bu gonderi zaten degerlendirilmis.", show_alert=True)
             return
-
         if verdict == "azdirici":
-            await run_db(adjust_user_points, target_uid, 4.0)
-            bonus_sub_id = await run_db(create_submission, target_uid, m_type or "photo", f_id or "", "Botu Azdir oyunundan", False)
-            _, _, b_mt, b_fid, b_cap, _ = await run_db(approve_submission_and_get_media, bonus_sub_id, 0.0, False)
-            await publish_to_channel(bot, bonus_sub_id, b_mt, b_fid, b_cap)
-            won_item = await run_db(get_random_standard_media, target_uid, "photo")
-            if won_item:
-                w_id, w_fid, w_cap = won_item
-                cap_html = f"Azdirici Odul Resim #{w_id}" + (f"\n{html.escape(w_cap)}" if w_cap else "")
-                sent = await bot.send_photo(chat_id=target_uid, photo=w_fid, caption=cap_html[:1024], parse_mode="HTML", protect_content=True)
-                await run_db(record_delivery_message, w_id, target_uid, getattr(sent, "message_id", None))
-                await run_db(record_gallery_sent, target_uid, w_id)
+            pts = await run_db(adjust_user_points, p_uid, 4.0)
+            gift_item = await run_db(get_random_standard_media, p_uid, "photo")
+            if gift_item:
+                g_sub_id, g_fid, g_cap = gift_item
+                cap_html = f"Azdirici Odul Foto #{g_sub_id}" + (f"\n{html.escape(g_cap)}" if g_cap else "")
+                try:
+                    sent_g = await bot.send_photo(
+                        chat_id=p_uid,
+                        photo=g_fid,
+                        caption=cap_html[:1024],
+                        parse_mode="HTML",
+                        protect_content=True,
+                    )
+                    await run_db(record_delivery_message, g_sub_id, p_uid, getattr(sent_g, "message_id", None))
+                    await run_db(record_gallery_sent, p_uid, g_sub_id)
+                except Exception:
+                    pass
             try:
-                await bot.send_message(chat_id=target_uid, text="Botu azdirdin! 1 resim ve +4 puan kazandin.")
+                await bot.send_message(chat_id=p_uid, text=f"Botu azdirdin! 1 resim ve +4 puan geldi. Guncel puan: {fmt_pts(pts)}")
             except Exception:
                 pass
-            etiket = "AZDIRICI (+1 resim, +4p)"
+            res_txt = "AZDIRICI (+1 resim, +4 puan)"
         elif verdict == "memnun":
-            await run_db(adjust_user_points, target_uid, 2.0)
+            pts = await run_db(adjust_user_points, p_uid, 2.0)
             try:
-                await bot.send_message(chat_id=target_uid, text="Botu memnun ettin! +2 puan kazandin.")
+                await bot.send_message(chat_id=p_uid, text=f"Botu memnun ettin! +2 puan geldi. Guncel puan: {fmt_pts(pts)}")
             except Exception:
                 pass
-            etiket = "MEMNUN EDICI (+2p)"
+            res_txt = "MEMNUN EDICI (+2 puan)"
         else:
             try:
-                await bot.send_message(chat_id=target_uid, text="Bot memnun olmadi, puan gelmedi.")
+                await bot.send_message(chat_id=p_uid, text="Bot memnun olmadi, puan gelmedi.")
             except Exception:
                 pass
-            etiket = "COK KOTU (0p)"
-
+            res_txt = "COK KOTU (0 puan)"
         if msg:
             try:
-                await msg.edit_caption(caption=((msg.caption or "") + f"\n\nKarar: {etiket}")[:1024], reply_markup=None)
+                await msg.edit_caption(caption=((msg.caption or "") + f"\n\nSonuc: {res_txt}")[:1024], reply_markup=None)
             except Exception:
                 pass
-        await callback.answer(f"Karar verildi: {etiket}")
-        return
-
-    if data.startswith(("delapprove:", "delreject:")):
-        raw_req = data.split(":", 1)[1]
-        if not raw_req.isdigit():
-            await callback.answer("Gecersiz talep.", show_alert=True)
-            return
-        req_id = int(raw_req)
-        approve_del = data.startswith("delapprove:")
-        ok, status_msg, sub_id, requester_id = await run_db(resolve_delete_request, req_id, approve_del)
-        if not ok:
-            await callback.answer(status_msg, show_alert=True)
-            return
-
-        deleted_msg_cnt = 0
-        if approve_del and sub_id is not None:
-            deleted_msg_cnt = await purge_submission_everywhere(bot, sub_id)
-
-        if msg:
-            try:
-                ek_not = f" ({deleted_msg_cnt} mesaj kaldirildi)" if approve_del else ""
-                await msg.edit_caption(caption=((msg.caption or "") + f"\n\n{status_msg}{ek_not}")[:1024], reply_markup=None)
-            except Exception:
-                pass
-        if requester_id and sub_id is not None:
-            try:
-                u_msg = f"Gonderi #{sub_id} silme talebin onaylandi ve icerik kaldirildi." if approve_del else f"Gonderi #{sub_id} silme talebin reddedildi."
-                await bot.send_message(chat_id=requester_id, text=u_msg)
-            except Exception:
-                pass
-        await callback.answer("Islem tamamlandi.", show_alert=True)
+        await callback.answer(res_txt, show_alert=True)
 
 
-@router.message()
-async def handle_messages(message: Message, bot: Bot) -> None:
+@router.message(F.photo | F.video)
+async def handle_media_submission(message: Message, bot: Bot) -> None:
     if not message.from_user:
         return
     uid = message.from_user.id
-    chat_id = message.chat.id
-    text = (message.text or message.caption or "").strip()
+    if await run_db(is_user_banned, uid):
+        await message.answer("Hesabin bot kullanimina kapatilmistir.")
+        return
+
+    await run_db(upsert_user, uid, message.from_user.username, message.from_user.full_name)
+
+    if message.photo:
+        media_type = "photo"
+        file_id = message.photo[-1].file_id
+    elif message.video:
+        media_type = "video"
+        file_id = message.video.file_id
+    else:
+        return
+
+    caption = (message.caption or "").strip() or None
+
+    # 1) Rol basvuru akisi (Tributer, Yorumcu, VIP, Moderatör)
+    if uid in pending_role_application_mode:
+        role_key = pending_role_application_mode.pop(uid)
+        app_id = await run_db(create_role_application, uid, role_key, media_type, file_id, caption)
+        role_title = _role_meta(role_key)["apply_label"]
+        try:
+            admin_cap = (
+                f"<b>Yeni Basvuru #{app_id}</b> [{html.escape(role_title)}]\n"
+                f"Basvuran: {fmt_copyable_user(uid, message.from_user.username, message.from_user.full_name)}\n"
+                f"Medya: {media_type}\n"
+                f"Yorum / Not: {html.escape(caption or '-')}"
+            )
+            await _send_media_by_type(
+                bot,
+                ADMIN_ID,
+                media_type,
+                file_id,
+                admin_cap[:1024],
+                reply_markup=build_application_review_keyboard(app_id),
+            )
+        except Exception:
+            pass
+        await message.answer(
+            f"{role_title} basvurun (#{app_id}) alindi ve admine iletildi.",
+            reply_markup=with_back([], "menu:profile_sup"),
+        )
+        return
+
+    # 2) Tributer tamamlama gonderimi
+    if uid in pending_tribute_delivery:
+        src_sub_id, owner_uid, src_msg_id = pending_tribute_delivery.pop(uid)
+        await safe_delete_by_id(bot, message.chat.id, src_msg_id)
+        new_sub_id = await run_db(
+            create_submission,
+            uid,
+            media_type,
+            file_id,
+            caption or f"Tribute #{src_sub_id}",
+            is_vip_pool=False,
+            is_tribute_pool=False,
+            is_commentator_pool=False,
+        )
+        await run_db(
+            record_role_delivery_log,
+            "tribute",
+            src_sub_id,
+            owner_uid,
+            uid,
+            message.from_user.username,
+            message.from_user.full_name,
+            media_type,
+            file_id,
+            caption,
+        )
+        rem_rerolls = await run_db(grant_role_rerolls_after_completion, uid, "tribute")
+        try:
+            tribute_cap = (
+                f"<b>Tamamlanan Tribute</b> (Kaynak #{src_sub_id} -> Yeni #{new_sub_id})\n"
+                f"Tribute Yapan: {fmt_copyable_user(uid, message.from_user.username, message.from_user.full_name)}\n"
+                f"Tribute Yaptiran ID: <code>{owner_uid}</code>\n"
+                f"Not: {html.escape(caption or '-')}"
+            )
+            await _send_media_by_type(
+                bot,
+                ADMIN_ID,
+                media_type,
+                file_id,
+                tribute_cap[:1024],
+                reply_markup=build_moderation_keyboard(new_sub_id, media_type, owner_user_id=uid),
+            )
+        except Exception:
+            pass
+        try:
+            owner_cap = f"Kaynak #{src_sub_id} icin hazirlanan tribute gonderildi:" + (f"\n{html.escape(caption)}" if caption else "")
+            sent_o = await _send_media_by_type(
+                bot,
+                owner_uid,
+                media_type,
+                file_id,
+                owner_cap[:1024],
+                protect_content=True,
+            )
+            await run_db(record_delivery_message, src_sub_id, owner_uid, getattr(sent_o, "message_id", None))
+        except Exception:
+            pass
+        await message.answer(
+            f"Tribute gonderildi ve kaydedildi! Baska Sec hakkin yenilendi ({rem_rerolls} hak).",
+            reply_markup=with_back([], "menu:main"),
+        )
+        return
+
+    # 3) Botu Azdir oyunu
+    if uid in pending_arouse_media_user:
+        pending_arouse_media_user.discard(uid)
+        game_sub_id = await run_db(create_game_submission, uid, media_type, file_id, caption)
+        try:
+            admin_cap = (
+                f"<b>Azdirici Oyun Gonderisi #{game_sub_id}</b> [{media_type}]\n"
+                f"Oyuncu: {fmt_copyable_user(uid, message.from_user.username, message.from_user.full_name)}\n"
+                f"Not: {html.escape(caption or '-')}"
+            )
+            await _send_media_by_type(bot, ADMIN_ID, media_type, file_id, admin_cap[:1024], reply_markup=build_arouse_verdict_keyboard(game_sub_id))
+        except Exception:
+            pass
+        await message.answer("Gonderin admine iletildi, degerlendirme bekleniyor.", reply_markup=with_back([], "menu:games"))
+        return
+
+    # 4) Benzer icerik kontrolu (aynı/çok benzer açıklama varsa kullanıcıya sor)
+    up_mode = pending_user_upload_mode.pop(uid, "standard")
+    similar = await run_db(find_similar_captions, caption)
+    if similar and caption:
+        pending_similar_upload[uid] = {
+            "mode": up_mode,
+            "media_type": media_type,
+            "file_id": file_id,
+            "caption": caption,
+        }
+        sim_lines = "\n".join([f"• #{sid} (%{pct} benzer): {html.escape(scap[:45])}" for sid, scap, pct in similar])
+        await message.answer(
+            f"<b>Benzer Icerik Uyarisi</b>\nBu baslikla/notla cok benzer kayitlar bulundu:\n{sim_lines}\n\nYine de yuklemek istiyor musun?",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[[
+                    InlineKeyboardButton(text="Evet, Yukle", callback_data="simup:confirm"),
+                    InlineKeyboardButton(text="Iptal Et", callback_data="simup:cancel"),
+                ]]
+            ),
+        )
+        return
+
+    # 5) VIP Medya Gonder akisi (1-5 puanli VIP onay kuyrugu)
+    if up_mode == "vip":
+        sub_id = await run_db(create_vip_pending_submission, uid, media_type, file_id, caption)
+        try:
+            admin_cap = (
+                f"<b>Yeni VIP Medya #{sub_id}</b> [{media_type}]\n"
+                f"Gonderen: {fmt_copyable_user(uid, message.from_user.username, message.from_user.full_name)}\n"
+                f"Not: {html.escape(caption or '-')}"
+            )
+            await _send_media_by_type(bot, ADMIN_ID, media_type, file_id, admin_cap[:1024], reply_markup=build_vip_moderation_keyboard(sub_id, uid))
+        except Exception:
+            pass
+        await message.answer(
+            f"VIP medyan #{sub_id} alindi ve VIP onay sirasina eklendi.",
+            reply_markup=with_back([], "menu:send_media"),
+        )
+        return
+
+    # 6) Standart / Tribute Yaptir / Yorumcu Yaptir akisi
+    is_trib_req = up_mode == "tribute"
+    is_comm_req = up_mode == "commentator"
+    sub_id = await run_db(
+        create_submission,
+        uid,
+        media_type,
+        file_id,
+        caption,
+        is_vip_pool=False,
+        is_tribute_pool=is_trib_req,
+        is_commentator_pool=is_comm_req,
+    )
+    try:
+        pool_lbl = " [TRIBUTE HAVUZU]" if is_trib_req else (" [YORUMCU HAVUZU]" if is_comm_req else "")
+        admin_cap = (
+            f"<b>Yeni Gonderi #{sub_id}</b> [{media_type}]{pool_lbl}\n"
+            f"Gonderen: {fmt_copyable_user(uid, message.from_user.username, message.from_user.full_name)}\n"
+            f"Not: {html.escape(caption or '-')}"
+        )
+        await _send_media_by_type(bot, ADMIN_ID, media_type, file_id, admin_cap[:1024], reply_markup=build_moderation_keyboard(sub_id, media_type, owner_user_id=uid))
+    except Exception:
+        pass
+    await message.answer(f"Gonderin #{sub_id} alindi ve onay sirasina eklendi.", reply_markup=with_back([], "menu:send_media"))
+
+
+@router.message(F.text)
+async def handle_text_inputs(message: Message, bot: Bot) -> None:
+    if not message.from_user or not message.text:
+        return
+    uid = message.from_user.id
+    text = message.text.strip()
 
     if await run_db(is_user_banned, uid):
         await message.answer("Hesabin bot kullanimina kapatilmistir.")
@@ -6135,46 +6280,42 @@ async def handle_messages(message: Message, bot: Bot) -> None:
 
     await run_db(upsert_user, uid, message.from_user.username, message.from_user.full_name)
 
-    # --- ADMIN TEK SEFERLIK / BEKLEYEN ISLEMLER ---
+    # --- ADMIN METIN GIRISLERI ---
     if is_admin_user(uid):
         if ADMIN_ID in pending_poll_creation:
             pending_poll_creation.discard(ADMIN_ID)
             parts = [p.strip() for p in text.split("|") if p.strip()]
             if len(parts) < 3:
                 await message.answer(
-                    "En az 1 soru ve 2 secenek gir. Ornek:\n<code>Soru? | Secenek 1 | Secenek 2</code>",
+                    "En az 1 soru ve 2 secenek yazmalisin. Ornek:\n<code>Soru? | Secenek 1 | Secenek 2</code>",
                     parse_mode="HTML",
-                    reply_markup=with_back([], "menu:admin"),
+                    reply_markup=with_back([], "menu:polls"),
                 )
                 return
-            poll_id = await run_db(create_poll_db, uid, parts[0], parts[1:])
+            poll_id = await run_db(create_poll_db, ADMIN_ID, parts[0], parts[1:])
+            q_txt, opts, counts, is_open = await run_db(get_poll_summary_db, poll_id) or (parts[0], parts[1:], {}, True)
             await message.answer(
-                f"Anket #{poll_id} olusturuldu ve yayina alindi.",
-                reply_markup=with_back(
-                    [[InlineKeyboardButton(text="Anketi Goruntule", callback_data=f"poll_view:{poll_id}")]],
-                    "menu:polls",
-                ),
+                _format_poll_text(poll_id, q_txt, opts, counts, is_open),
+                parse_mode="HTML",
+                reply_markup=build_poll_keyboard(poll_id, opts, is_open, is_admin=True),
             )
             return
 
         if ADMIN_ID in pending_admin_user_info_lookup:
             pending_admin_user_info_lookup.discard(ADMIN_ID)
-            if not text:
-                await message.answer("Gecerli bir ID veya @kullanici_adi yaz.", reply_markup=with_back([], "menu:admin"))
-                return
-            await _collect_and_report_user_info(bot, chat_id, text)
+            await _collect_and_report_user_info(bot, message.chat.id, text)
             return
 
         if ADMIN_ID in pending_quest_target_lookup:
             pending_quest_target_lookup.discard(ADMIN_ID)
             resolved = await run_db(resolve_user_by_query, text)
             if not resolved:
-                await message.answer("Kullanici bulunamadi. Gecerli bir ID veya @kullanici_adi yaz.", reply_markup=with_back([], "apanel:quest_menu"))
+                await message.answer("Kullanici bulunamadi. Gecerli bir ID veya @kullanici_adi yaz:", reply_markup=with_back([], "apanel:quest_menu"))
                 return
             t_uid = resolved[0]
             pending_quest_draft[ADMIN_ID] = {"target_user_id": t_uid}
             await message.answer(
-                f"Hedef Kullanici: {fmt_copyable_user(resolved[0], resolved[1], resolved[2])}\nGorev tamamlaninca verilecek puanı sec:",
+                f"Hedef Kullanici: {fmt_copyable_user(resolved[0], resolved[1], resolved[2])}\nGorev odul puanini sec:",
                 parse_mode="HTML",
                 reply_markup=build_quest_points_keyboard(t_uid),
             )
@@ -6184,13 +6325,13 @@ async def handle_messages(message: Message, bot: Bot) -> None:
             pending_quest_custom_pts.discard(ADMIN_ID)
             pts_val = _parse_float(text)
             draft = pending_quest_draft.get(ADMIN_ID)
-            if not draft or pts_val is None or pts_val <= 0:
-                await message.answer("Gecerli pozitif bir puan sayisi yaz (orn: 2.5):", reply_markup=with_back([], "apanel:quest_menu"))
+            if pts_val is None or pts_val <= 0 or not draft or "target_user_id" not in draft:
+                await message.answer("Gecerli pozitif bir puan sayisi yaz (orn: 3 veya 1.5):", reply_markup=with_back([], "apanel:quest_menu"))
                 return
             draft["reward_points"] = pts_val
             pending_quest_title.add(ADMIN_ID)
             await message.answer(
-                f"Odul: <b>+{fmt_pts(pts_val)} puan</b>\nSimdi verilecek gorevin aciklamasini/basligini yaz:",
+                f"Hedef ID: <code>{draft['target_user_id']}</code> | Odul: <b>+{fmt_pts(pts_val)} puan</b>\nSimdi gorev aciklamasini / basligini yaz:",
                 parse_mode="HTML",
                 reply_markup=with_back([], "apanel:quest_menu"),
             )
@@ -6199,276 +6340,243 @@ async def handle_messages(message: Message, bot: Bot) -> None:
         if ADMIN_ID in pending_quest_title:
             pending_quest_title.discard(ADMIN_ID)
             draft = pending_quest_draft.pop(ADMIN_ID, None)
-            if not draft or not text:
-                await message.answer("Gorev basligi bos olamaz.", reply_markup=with_back([], "apanel:quest_menu"))
+            if not draft or "target_user_id" not in draft or "reward_points" not in draft:
+                await message.answer("Gorev taslagi bulunamadi, tekrar dene.", reply_markup=with_back([], "apanel:quest_menu"))
                 return
             t_uid = int(draft["target_user_id"])
-            r_pts = float(draft.get("reward_points", 1.0))
-            quest_id = await run_db(assign_user_quest, t_uid, text, r_pts)
+            pts_val = float(draft["reward_points"])
+            quest_id = await run_db(assign_user_quest, t_uid, text, pts_val)
             try:
                 await bot.send_message(
                     chat_id=t_uid,
-                    text=f"Yeni gorev atandi (#{quest_id}):\n{text}\nOdul: +{fmt_pts(r_pts)} puan",
+                    text=(
+                        f"<b>Yeni Gorev Atandi! #{quest_id}</b>\n"
+                        f"Gorev: {html.escape(text)}\n"
+                        f"Odul: +{fmt_pts(pts_val)} puan\n"
+                        f"Tamamlayinca <b>Gorevler</b> ekranindan bildirebilirsin."
+                    ),
+                    parse_mode="HTML",
                 )
             except Exception:
                 pass
             await message.answer(
-                f"Gorev #{quest_id} ({fmt_copyable_id(t_uid)}) kullanicisina atandi (+{fmt_pts(r_pts)}p).",
+                f"Gorev #{quest_id} (<code>{t_uid}</code>, +{fmt_pts(pts_val)}p) verildi.",
                 parse_mode="HTML",
                 reply_markup=with_back([], "menu:admin"),
             )
             return
 
-        if ADMIN_ID in pending_admin_dm_user:
-            target_uid = pending_admin_dm_user.pop(ADMIN_ID)
-            try:
-                if message.photo:
-                    await bot.send_photo(chat_id=target_uid, photo=message.photo[-1].file_id, caption=text or None)
-                elif message.video:
-                    await bot.send_video(chat_id=target_uid, video=message.video.file_id, caption=text or None, request_timeout=180)
-                elif text:
-                    await bot.send_message(chat_id=target_uid, text=f"Admin Mesaji:\n{text}")
-                else:
-                    await message.answer("Gonderilecek icerik bulunamadi.", reply_markup=with_back([], "menu:admin"))
-                    return
-                await message.answer("Mesaj iletildi ve tek mesajlik sohbet ekrani kapatildi.", reply_markup=with_back([], "menu:admin"))
-            except Exception as exc:
-                await message.answer(f"Mesaj gonderilemedi: {exc}", reply_markup=with_back([], "menu:admin"))
+        if ADMIN_ID in pending_rand_interval_admin:
+            pending_rand_interval_admin.discard(ADMIN_ID)
+            if not text.isdigit() or not (1 <= int(text) <= 1440):
+                await message.answer("1 ile 1440 arasinda bir dakika sayisi yaz:", reply_markup=with_back([], "apanel:random_dist"))
+                return
+            await run_db(set_random_dist_interval, int(text))
+            await _send_random_dist_menu(bot, message.chat.id)
+            return
+
+        if ADMIN_ID in pending_rand_count_admin:
+            pending_rand_count_admin.discard(ADMIN_ID)
+            if not text.isdigit() or not (1 <= int(text) <= 50):
+                await message.answer("1 ile 50 arasinda bir kisi sayisi yaz:", reply_markup=with_back([], "apanel:random_dist"))
+                return
+            await run_db(set_random_dist_count, int(text))
+            await _send_random_dist_menu(bot, message.chat.id)
+            return
+
+        if ADMIN_ID in pending_gallery_hist_count_admin:
+            pending_gallery_hist_count_admin.discard(ADMIN_ID)
+            h_type = pending_gallery_hist_type.pop(ADMIN_ID, "added")
+            r_mode = pending_gallery_hist_sub_mode.pop(ADMIN_ID, None)
+            if not text.isdigit() or not (1 <= int(text) <= 50):
+                await message.answer("1 ile 50 arasinda bir sayi yaz:", reply_markup=with_back([], "apanel:gallery_hist"))
+                return
+            await _send_gallery_hist_by_count(bot, message.chat.id, h_type, int(text), role_mode=r_mode)
+            return
+
+        if ADMIN_ID in pending_photo_lookup_admin:
+            pending_photo_lookup_admin.discard(ADMIN_ID)
+            if not text.isdigit() or int(text) < 1:
+                await message.answer("Gecerli bir fotograf numarasi yaz (orn: 12):", reply_markup=with_back([], "menu:admin"))
+                return
+            await _show_photo_history_by_number(bot, message.chat.id, int(text))
             return
 
         if ADMIN_ID in pending_admin_dm_lookup:
             pending_admin_dm_lookup.discard(ADMIN_ID)
             resolved = await run_db(resolve_user_by_query, text)
             if not resolved:
-                await message.answer("Kullanici bulunamadi. Gecerli bir ID veya @kullanici_adi yaz.", reply_markup=with_back([], "apanel:users"))
+                await message.answer("Kullanici bulunamadi. Gecerli bir ID veya @kullanici_adi yaz:", reply_markup=with_back([], "apanel:users"))
                 return
             t_uid = resolved[0]
             summary = await run_db(get_user_summary, t_uid)
             if not summary:
-                await run_db(upsert_user, t_uid, resolved[1], resolved[2])
-                summary = await run_db(get_user_summary, t_uid)
-            if summary:
                 await message.answer(
-                    _format_user_manage_text(summary),
+                    f"Kullanici <code>{t_uid}</code> kaydi bulunamadi.",
                     parse_mode="HTML",
-                    reply_markup=build_user_manage_keyboard(
-                        target_uid=t_uid,
-                        is_banned=summary[4],
-                        is_vip=summary[6],
-                        is_tribute=summary[7],
-                        is_commentator=summary[8],
-                    ),
+                    reply_markup=with_back([], "apanel:users"),
                 )
+                return
+            await message.answer(
+                _format_user_manage_text(summary),
+                parse_mode="HTML",
+                reply_markup=build_user_manage_keyboard(
+                    t_uid,
+                    bool(summary[4]),
+                    bool(summary[6]),
+                    bool(summary[7]),
+                    bool(summary[8]),
+                ),
+            )
+            return
+
+        if ADMIN_ID in pending_admin_dm_user:
+            target_uid = pending_admin_dm_user.pop(ADMIN_ID)
+            try:
+                await bot.send_message(chat_id=target_uid, text=f"Adminden mesaj:\n{text}")
+                await message.answer(f"Mesaj <code>{target_uid}</code> kullanicisina iletildi. Sohbet penceresi kapatildi.", parse_mode="HTML", reply_markup=with_back([], "menu:admin"))
+            except Exception as exc:
+                await message.answer(f"Mesaj gonderilemedi: {html.escape(str(exc))}", reply_markup=with_back([], "menu:admin"))
             return
 
         if ADMIN_ID in pending_admin_gift_note_sub:
             sub_id = pending_admin_gift_note_sub.pop(ADMIN_ID)
-            await gift_photo_to_all_users(bot, chat_id, sub_id, custom_note=text or None)
+            await gift_photo_to_all_users(bot, message.chat.id, sub_id, text)
             return
 
         if ADMIN_ID in pending_admin_goal_set:
             pending_admin_goal_set.discard(ADMIN_ID)
-            if not text.isdigit() or int(text) <= 0:
-                await message.answer("Pozitif bir sayi yaz.", reply_markup=with_back([], "menu:admin"))
+            if not text.isdigit() or int(text) < 1:
+                await message.answer("Pozitif bir sayi yaz:", reply_markup=with_back([], "menu:admin"))
                 return
-            new_goal = int(text)
-            await run_db(set_gallery_goal, new_goal)
-            await message.answer(f"Yeni galeri hedefi: {new_goal}", reply_markup=with_back([], "menu:admin"))
+            await run_db(set_gallery_goal, int(text))
+            await message.answer(f"Yeni galeri hedefi: {int(text)}", reply_markup=with_back([], "menu:admin"))
             return
 
         if ADMIN_ID in pending_admin_broadcast:
             pending_admin_broadcast.discard(ADMIN_ID)
-            if not text:
-                await message.answer("Duyuru metni bos olamaz.", reply_markup=with_back([], "apanel:sys_menu"))
-                return
-            await broadcast_text_to_all(bot, chat_id, text)
+            await broadcast_text_to_all(bot, message.chat.id, text)
             return
 
-        if ADMIN_ID in pending_photo_lookup_admin:
-            pending_photo_lookup_admin.discard(ADMIN_ID)
-            if not text.isdigit() or int(text) <= 0:
-                await message.answer("Gecerli bir fotograf numarasi yaz.", reply_markup=with_back([], "menu:admin"))
-                return
-            await _show_photo_history_by_number(bot, chat_id, int(text))
-            return
+    # --- YORUMCU TAMAMLAMA METNI ---
+    if uid in pending_commentator_delivery:
+        src_sub_id, owner_uid, src_msg_id = pending_commentator_delivery.pop(uid)
+        await safe_delete_by_id(bot, message.chat.id, src_msg_id)
+        await run_db(create_media_comment, src_sub_id, uid, text)
+        await run_db(mark_submission_commentator_pool, src_sub_id)
+        src_item = await run_db(get_role_pool_source_by_id, "commentator", src_sub_id)
+        src_m_type = src_item[2] if src_item else "comment_text"
+        src_f_id = src_item[3] if src_item else ""
+        await run_db(
+            record_role_delivery_log,
+            "commentator",
+            src_sub_id,
+            owner_uid,
+            uid,
+            message.from_user.username,
+            message.from_user.full_name,
+            src_m_type,
+            src_f_id,
+            text,
+        )
+        rem_rerolls = await run_db(grant_role_rerolls_after_completion, uid, "commentator")
+        try:
+            await bot.send_message(
+                chat_id=ADMIN_ID,
+                text=(
+                    f"<b>Tamamlanan Yorumcu Gorevi</b> (Kaynak #{src_sub_id})\n"
+                    f"Yorumcu: {fmt_copyable_user(uid, message.from_user.username, message.from_user.full_name)}\n"
+                    f"Yaptiran ID: <code>{owner_uid}</code>\n"
+                    f"Yorum: {html.escape(text)}"
+                ),
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+        try:
+            await bot.send_message(
+                chat_id=owner_uid,
+                text=f"Medyan #{src_sub_id} icin yeni yorum eklendi:\n{html.escape(text)}",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+        await message.answer(
+            f"Yorumun #{src_sub_id} icin kaydedildi! Baska Sec hakkin yenilendi ({rem_rerolls} hak).",
+            reply_markup=with_back([], "menu:main"),
+        )
+        return
 
-        if ADMIN_ID in pending_gallery_hist_count_admin:
-            pending_gallery_hist_count_admin.discard(ADMIN_ID)
-            hist_type = pending_gallery_hist_type.pop(ADMIN_ID, "added")
-            role_mode = pending_gallery_hist_sub_mode.pop(ADMIN_ID, None)
-            if not text.isdigit() or not (1 <= int(text) <= 50):
-                await message.answer("1 ile 50 arasinda bir sayi yaz.", reply_markup=with_back([], "apanel:gallery_hist"))
-                return
-            await _send_gallery_hist_by_count(bot, chat_id, hist_type, int(text), role_mode=role_mode)
-            return
-
-        if ADMIN_ID in pending_rand_interval_admin:
-            pending_rand_interval_admin.discard(ADMIN_ID)
-            if not text.isdigit() or not (1 <= int(text) <= 1440):
-                await message.answer("1 ile 1440 arasinda bir dakika sayisi yaz.", reply_markup=with_back([], "apanel:random_dist"))
-                return
-            mins = int(text)
-            await run_db(set_random_dist_interval, mins)
-            await message.answer(f"Random dagitim araligi {mins} dakika olarak ayarlandi.", reply_markup=with_back([], "apanel:random_dist"))
-            return
-
-        if ADMIN_ID in pending_rand_count_admin:
-            pending_rand_count_admin.discard(ADMIN_ID)
-            if not text.isdigit() or not (1 <= int(text) <= 50):
-                await message.answer("1 ile 50 arasinda bir kisi sayisi yaz.", reply_markup=with_back([], "apanel:random_dist"))
-                return
-            cnt = int(text)
-            await run_db(set_random_dist_count, cnt)
-            await message.answer(f"Random dagitim kisi sayisi {cnt} olarak ayarlandi.", reply_markup=with_back([], "apanel:random_dist"))
-            return
-
-    # --- PUAN DONUSTURME ---
+    # --- PUAN DONUSTURME (PUAN -> TL BAKIYE) ---
     if uid in pending_points_convert:
         pending_points_convert.discard(uid)
         pts_amt = _parse_float(text)
         if pts_amt is None or pts_amt <= 0:
-            await message.answer("Gecerli bir puan sayisi yaz (orn: 100).", reply_markup=with_back([], "menu:rewards"))
+            await message.answer("Gecerli bir puan miktari yaz (orn: 100):", reply_markup=with_back([], "menu:rewards"))
             return
-        ok, res_msg, rem_pts, cash_bal = await run_db(convert_points_to_cash_try, uid, pts_amt)
+        ok, res_msg, new_pts, new_cash = await run_db(convert_points_to_cash_try, uid, pts_amt)
         await message.answer(
-            f"{res_msg}\nKalan Puan: {fmt_pts(rem_pts)} | Bakiye: {cash_bal:.2f} TL",
+            f"{res_msg}\nGuncel Puan: <b>{fmt_pts(new_pts)}</b> | Guncel Bakiye: <b>{new_cash:.2f} TL</b>",
+            parse_mode="HTML",
             reply_markup=with_back([], "menu:rewards"),
         )
         return
 
-    # --- BASVURU GONDERIM AKISI ---
-    if uid in pending_role_application_mode:
-        role_key = pending_role_application_mode.pop(uid)
-        if role_key == "commentator" and not message.photo:
-            await message.answer("Yorumcu basvurusu icin lutfen bir fotograf ve aciklama/not kisminda yorumunu gonder.", reply_markup=with_back([], "menu:apply"))
+    # --- SAYI SEC OYUNU ---
+    if uid in pending_number_pick_user:
+        pending_number_pick_user.discard(uid)
+        if not text.isdigit() or int(text) < 1:
+            await run_db(adjust_user_points, uid, NUMBER_PICK_COST_POINTS)
+            await message.answer("Gecersiz sayi, puan iade edildi.", reply_markup=with_back([], "menu:games"))
             return
-        if not message.photo and not message.video:
-            await message.answer("Basvuru icin lutfen bir fotograf veya video gonder.", reply_markup=with_back([], "menu:apply"))
+        chosen_num = int(text)
+        picked = await run_db(get_approved_media_by_number, chosen_num)
+        if not picked:
+            await run_db(adjust_user_points, uid, NUMBER_PICK_COST_POINTS)
+            await message.answer("Galeride medya bulunamadi, puan iade edildi.", reply_markup=with_back([], "menu:games"))
             return
-
-        m_type = "photo" if message.photo else "video"
-        f_id = message.photo[-1].file_id if message.photo else message.video.file_id
-        app_id = await run_db(create_role_application, uid, role_key, m_type, f_id, text or None)
-        role_lbl = _role_meta(role_key)["apply_label"]
-
+        sub_id, m_type, f_id, cap = picked
+        cap_html = f"Sayi #{chosen_num} (Medya #{sub_id})" + (f"\n{html.escape(cap)}" if cap else "")
         try:
-            admin_txt = (
-                f"<b>Yeni Basvuru #{app_id}</b> [{html.escape(role_lbl)}]\n"
-                f"Basvuran: {fmt_copyable_user(uid, message.from_user.username, message.from_user.full_name)}\n"
-                f"Medya Turu: {m_type}\n"
-                f"Yorum / Not: {html.escape(text or '-')}"
-            )
             await _send_media_by_type(
                 bot=bot,
-                chat_id=ADMIN_ID,
+                chat_id=message.chat.id,
                 media_type=m_type,
                 file_id=f_id,
-                caption=admin_txt[:1024],
-                reply_markup=build_application_review_keyboard(app_id),
+                caption=cap_html[:1024],
+                reply_markup=build_won_media_keyboard(sub_id),
+                protect_content=True,
+                track_submission_id=sub_id,
             )
+            await run_db(record_gallery_sent, uid, sub_id)
         except Exception:
-            pass
-
-        await message.answer(
-            f"{role_lbl} basvurun #{app_id} alindi ve admine iletildi.",
-            reply_markup=with_back([], "menu:profile_sup"),
-        )
+            await run_db(adjust_user_points, uid, NUMBER_PICK_COST_POINTS)
+            raise
         return
 
-    # --- TRIBUTECI TESLIMATI ---
-    if uid in pending_tribute_delivery:
-        sub_id, owner_uid, src_msg_id = pending_tribute_delivery.pop(uid)
-        if not message.photo and not message.video:
-            await message.answer("Tribute teslimi icin fotograf veya video gondermelisin.", reply_markup=with_back([], "menu:main"))
-            return
-        m_type = "photo" if message.photo else "video"
-        f_id = message.photo[-1].file_id if message.photo else message.video.file_id
-        await run_db(
-            record_role_delivery_log,
-            "tribute",
-            sub_id,
-            owner_uid,
-            uid,
-            message.from_user.username,
-            message.from_user.full_name,
-            m_type,
-            f_id,
-            text or None,
-        )
-        new_rerolls = await run_db(grant_role_rerolls_after_completion, uid, "tribute")
-        await safe_delete_by_id(bot, chat_id, src_msg_id)
-        try:
-            t_cap = (
-                f"<b>Yeni Tribute Teslimi</b> (Kaynak #{sub_id})\n"
-                f"Tributeci: {fmt_copyable_user(uid, message.from_user.username, message.from_user.full_name)}\n"
-                f"Yaptiran: {fmt_copyable_id(owner_uid)}"
-                + (f"\nNot: {html.escape(text)}" if text else "")
-            )
-            await _send_media_by_type(bot, ADMIN_ID, m_type, f_id, t_cap[:1024])
-            if owner_uid != ADMIN_ID:
-                await _send_media_by_type(
-                    bot,
-                    owner_uid,
-                    m_type,
-                    f_id,
-                    (f"Tribute istegin (#{sub_id}) icin yeni icerik hazirlandi!" + (f"\nNot: {html.escape(text)}" if text else ""))[:1024],
-                )
-        except Exception:
-            pass
-        await message.answer(
-            f"Tribute teslim edildi! Baska Sec hakkin {new_rerolls} olarak yenilendi.",
-            reply_markup=with_back([], "menu:main"),
-        )
-        return
-
-    # --- YORUMCU TESLIMATI ---
-    if uid in pending_commentator_delivery:
-        sub_id, owner_uid, src_msg_id = pending_commentator_delivery.pop(uid)
-        if not text:
-            await message.answer("Yorum metni bos olamaz.", reply_markup=with_back([], "menu:main"))
-            return
+    # --- MEDYA YORUMLAMA ---
+    if uid in pending_commentator_photo_user:
+        sub_id = pending_commentator_photo_user.pop(uid)
         await run_db(create_media_comment, sub_id, uid, text)
         await run_db(mark_submission_commentator_pool, sub_id)
-        await run_db(
-            record_role_delivery_log,
-            "commentator",
-            sub_id,
-            owner_uid,
-            uid,
-            message.from_user.username,
-            message.from_user.full_name,
-            "comment_text",
-            "",
-            text,
-        )
-        new_rerolls = await run_db(grant_role_rerolls_after_completion, uid, "commentator")
-        await safe_delete_by_id(bot, chat_id, src_msg_id)
         try:
-            c_txt = (
-                f"<b>Yeni Yorumcu Yorumu</b> (Kaynak #{sub_id})\n"
-                f"Yorumcu: {fmt_copyable_user(uid, message.from_user.username, message.from_user.full_name)}\n"
-                f"Yaptiran: {fmt_copyable_id(owner_uid)}\n"
-                f"Yorum: {html.escape(text)}"
+            await bot.send_message(
+                chat_id=ADMIN_ID,
+                text=(
+                    f"<b>Yeni Medya Yorumu</b> [Foto #{sub_id}]\n"
+                    f"Yorumcu: {fmt_copyable_user(uid, message.from_user.username, message.from_user.full_name)}\n"
+                    f"Yorum: {html.escape(text)}"
+                ),
+                parse_mode="HTML",
             )
-            await bot.send_message(chat_id=ADMIN_ID, text=c_txt[:4000], parse_mode="HTML")
-            if owner_uid != ADMIN_ID:
-                await bot.send_message(
-                    chat_id=owner_uid,
-                    text=f"Gonderine (#{sub_id}) yeni yorum yazildi:\n{text}",
-                )
         except Exception:
             pass
-        await message.answer(
-            f"Yorumun kaydedildi! Baska Sec hakkin {new_rerolls} olarak yenilendi.",
-            reply_markup=with_back([], "menu:main"),
-        )
+        await message.answer(f"Foto #{sub_id} icin yorumun kaydedildi.", reply_markup=with_back([], "menu:main"))
         return
 
+    # --- OZEL SILME SEBEBI ---
     if uid in pending_custom_delete_sub:
         sub_id = pending_custom_delete_sub.pop(uid)
-        if not text:
-            await message.answer("Silme sebebi bos olamaz.", reply_markup=with_back([], "gal:mysubs"))
-            return
         sub = await run_db(get_submission_for_user, sub_id, uid)
         if sub:
             req_id = await run_db(create_delete_request, sub_id, uid, text)
@@ -6490,102 +6598,12 @@ async def handle_messages(message: Message, bot: Bot) -> None:
                 )
             except Exception:
                 pass
-        await message.answer("Silme talebin admine gonderildi.", reply_markup=with_back([], "menu:gallery"))
+        await message.answer("Silme talebin admine iletildi.", reply_markup=with_back([], "menu:gallery"))
         return
 
-    if uid in pending_user_media_comment_sub:
-        sub_id = pending_user_media_comment_sub.pop(uid)
-        if not text:
-            await message.answer("Yorum bos olamaz.", reply_markup=with_back([], "menu:main"))
-            return
-        comment_id = await run_db(create_media_comment, sub_id, uid, text)
-        await run_db(mark_submission_commentator_pool, sub_id)
-        try:
-            await bot.send_message(
-                chat_id=ADMIN_ID,
-                text=(
-                    f"<b>Medya Yorumu #{comment_id}</b> | Gonderi #{sub_id}\n"
-                    f"Yazan: {fmt_copyable_user(uid, message.from_user.username, message.from_user.full_name)}\n"
-                    f"Yorum: {html.escape(text)}"
-                ),
-                parse_mode="HTML",
-            )
-        except Exception:
-            pass
-        await message.answer("Yorumun kaydedildi.", reply_markup=with_back([], "menu:main"))
-        return
-
-    if uid in pending_commentator_photo_user:
-        sub_id = pending_commentator_photo_user.pop(uid)
-        if not text:
-            await message.answer("Yorum bos olamaz.", reply_markup=with_back([], "menu:main"))
-            return
-        comment_id = await run_db(create_media_comment, sub_id, uid, text)
-        await run_db(mark_submission_commentator_pool, sub_id)
-        try:
-            await bot.send_message(
-                chat_id=ADMIN_ID,
-                text=(
-                    f"<b>Yorumcu Yorumu #{comment_id}</b> | Foto #{sub_id}\n"
-                    f"Yazan: {fmt_copyable_user(uid, message.from_user.username, message.from_user.full_name)}\n"
-                    f"Yorum: {html.escape(text)}"
-                ),
-                parse_mode="HTML",
-            )
-        except Exception:
-            pass
-        await message.answer("Yorumun kaydedildi.", reply_markup=with_back([], "menu:main"))
-        return
-
-    if uid in pending_number_pick_user:
-        pending_number_pick_user.discard(uid)
-        if not text.isdigit() or int(text) < 1:
-            await message.answer("Pozitif bir tam sayi yaz.", reply_markup=with_back([], "menu:games"))
-            return
-        picked = await run_db(get_approved_media_by_number, int(text))
-        if not picked:
-            await message.answer("Medya bulunamadi.", reply_markup=with_back([], "menu:games"))
-            return
-        sub_id, m_type, f_id, cap = picked
-        cap_html = f"Secilen #{int(text)} (Medya #{sub_id})" + (f"\n{html.escape(cap)}" if cap else "")
-        await _send_media_by_type(
-            bot=bot,
-            chat_id=chat_id,
-            media_type=m_type,
-            file_id=f_id,
-            caption=cap_html[:1024],
-            reply_markup=build_won_media_keyboard(sub_id),
-            protect_content=True,
-            track_submission_id=sub_id,
-        )
-        await run_db(record_gallery_sent, uid, sub_id)
-        return
-
-    if uid in pending_arouse_media_user:
-        if not message.photo and not message.video:
-            await message.answer("Botu Azdir oyunu icin fotograf veya video gonder.", reply_markup=with_back([], "menu:games"))
-            return
-        pending_arouse_media_user.discard(uid)
-        m_type = "photo" if message.photo else "video"
-        f_id = message.photo[-1].file_id if message.photo else message.video.file_id
-        game_sub_id = await run_db(create_game_submission, uid, m_type, f_id, text or None)
-        try:
-            admin_cap = (
-                f"<b>Azdirici Oyun Gonderisi #{game_sub_id}</b> [{m_type}]\n"
-                f"Gonderen: {fmt_copyable_user(uid, message.from_user.username, message.from_user.full_name)}\n"
-                f"Not: {html.escape(text or '-')}"
-            )
-            await _send_media_by_type(bot, ADMIN_ID, m_type, f_id, admin_cap[:1024], reply_markup=build_arouse_verdict_keyboard(game_sub_id))
-        except Exception:
-            pass
-        await message.answer("Gonderin admine iletildi, degerlendirme bekleniyor.", reply_markup=with_back([], "menu:games"))
-        return
-
+    # --- DESTEK / YORUM ---
     if uid in pending_support_category:
         cat_lbl = pending_support_category.pop(uid)
-        if not text:
-            await message.answer("Mesaj bos olamaz.", reply_markup=with_back([], "menu:profile_sup"))
-            return
         ticket_id = await run_db(create_support_ticket, uid, f"[{cat_lbl}] {text}")
         try:
             await bot.send_message(
@@ -6596,118 +6614,31 @@ async def handle_messages(message: Message, bot: Bot) -> None:
                     f"Mesaj: {html.escape(text)}"
                 ),
                 parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Mesaj At", callback_data=f"umg:dm:{uid}")]]),
             )
         except Exception:
             pass
-        await message.answer(f"Kaydin #{ticket_id} alindi.", reply_markup=with_back([], "menu:profile_sup"))
+        await message.answer(f"[{cat_lbl}] mesajin #{ticket_id} ile kaydedildi.", reply_markup=with_back([], "menu:profile_sup"))
         return
 
-    if message.photo or message.video:
-        m_type = "photo" if message.photo else "video"
-        f_id = message.photo[-1].file_id if message.photo else message.video.file_id
-        up_mode = pending_user_upload_mode.pop(uid, "standard")
-
-        similar = await run_db(find_similar_captions, text or None)
-        if similar:
-            pending_similar_upload[uid] = {
-                "mode": up_mode,
-                "media_type": m_type,
-                "file_id": f_id,
-                "caption": text or None,
-            }
-            sim_lines = "\n".join([f"• Benzer #{sid} (%{pct}): {html.escape(cap[:40])}" for sid, cap, pct in similar])
-            await message.answer(
-                f"<b>Benzer Icerik Uyarisi</b>\nBu aciklamaya benzer mevcut kayitlar bulundu:\n{sim_lines}\n\nYine de yuklemek istiyor musun?",
-                parse_mode="HTML",
-                reply_markup=InlineKeyboardMarkup(
-                    inline_keyboard=[[
-                        InlineKeyboardButton(text="Evet, Yine de Yukle", callback_data="simup:confirm"),
-                        InlineKeyboardButton(text="Iptal Et", callback_data="simup:cancel"),
-                    ]]
-                ),
-            )
-            return
-
-        if up_mode == "vip":
-            sub_id = await run_db(create_vip_pending_submission, uid, m_type, f_id, text or None)
-            try:
-                admin_cap = (
-                    f"<b>Yeni VIP Medya #{sub_id}</b> [{m_type}]\n"
-                    f"Gonderen: {fmt_copyable_user(uid, message.from_user.username, message.from_user.full_name)}\n"
-                    f"Not: {html.escape(text or '-')}"
-                )
-                await _send_media_by_type(
-                    bot,
-                    ADMIN_ID,
-                    m_type,
-                    f_id,
-                    admin_cap[:1024],
-                    reply_markup=build_vip_moderation_keyboard(sub_id, uid),
-                )
-            except Exception:
-                pass
-            await message.answer(
-                f"VIP medyan #{sub_id} alindi ve VIP onay sirasina eklendi.",
-                reply_markup=with_back([], "menu:send_media"),
-            )
-            return
-
-        is_trib_req = up_mode == "tribute"
-        is_comm_req = up_mode == "commentator"
-        sub_id = await run_db(
-            create_submission,
-            uid,
-            m_type,
-            f_id,
-            text or None,
-            is_vip_pool=False,
-            is_tribute_pool=is_trib_req,
-            is_commentator_pool=is_comm_req,
-        )
-        try:
-            pool_lbl = " [TRIBUTE HAVUZU]" if is_trib_req else (" [YORUMCU HAVUZU]" if is_comm_req else "")
-            admin_cap = (
-                f"<b>Yeni Gonderi #{sub_id}</b> [{m_type}]{pool_lbl}\n"
-                f"Gonderen: {fmt_copyable_user(uid, message.from_user.username, message.from_user.full_name)}\n"
-                f"Not: {html.escape(text or '-')}"
-            )
-            await _send_media_by_type(
-                bot,
-                ADMIN_ID,
-                m_type,
-                f_id,
-                admin_cap[:1024],
-                reply_markup=build_moderation_keyboard(sub_id, m_type, owner_user_id=uid),
-            )
-        except Exception:
-            pass
-        await message.answer(f"Gonderin #{sub_id} alindi ve onay sirasina eklendi.", reply_markup=with_back([], "menu:send_media"))
-        return
-
-    await _render_main_menu(bot, chat_id, uid, message.from_user.full_name)
+    await _render_main_menu(bot, message.chat.id, uid, message.from_user.full_name)
 
 
 async def main() -> None:
-    threading.Thread(target=_start_health_server, daemon=True).start()
     await run_db(init_db)
-
-    session = AiohttpSession(timeout=180)
+    threading.Thread(target=_start_health_server, daemon=True).start()
+    session = AiohttpSession(timeout=180.0)
     bot = Bot(token=BOT_TOKEN, session=session)
     dp = Dispatcher()
     dp.include_router(router)
-
-    bg_tasks: list[asyncio.Task] = []
-    if RENDER_EXTERNAL_URL:
-        bg_tasks.append(asyncio.create_task(keep_alive_loop()))
-    bg_tasks.append(asyncio.create_task(random_broadcast_worker(bot)))
-
+    keep_alive_task = asyncio.create_task(keep_alive_loop())
+    random_dist_task = asyncio.create_task(random_broadcast_worker(bot))
     try:
-        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types(), request_timeout=180)
+        await dp.start_polling(bot)
     finally:
-        for t in bg_tasks:
-            t.cancel()
-        if bg_tasks:
-            await asyncio.gather(*bg_tasks, return_exceptions=True)
+        keep_alive_task.cancel()
+        random_dist_task.cancel()
+        await asyncio.gather(keep_alive_task, random_dist_task, return_exceptions=True)
         await bot.session.close()
 
 
