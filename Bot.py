@@ -16,6 +16,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 import aiohttp
 import psycopg
 from psycopg import sql
+from psycopg_pool import ConnectionPool
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -233,8 +234,41 @@ def clear_pending_for_user(uid: int) -> None:
         pending_event_hours_admin.discard(uid)
 
 
+# PostgreSQL baglantilari her sorguda yeniden acilmasin diye tek havuz kullanilir.
+_db_pool: ConnectionPool | None = None
+
+
+def init_pool() -> None:
+    """Senkron psycopg baglanti havuzunu baslatir (run_db ile thread'de cagrilir)."""
+    global _db_pool
+    if _db_pool is not None:
+        return
+    pool = ConnectionPool(
+        conninfo=DATABASE_URL,
+        min_size=1,
+        max_size=5,
+        timeout=10,
+        max_waiting=20,
+        kwargs={"autocommit": True, "connect_timeout": 10},
+        open=False,
+    )
+    pool.open(wait=True, timeout=15)
+    _db_pool = pool
+    logger.info("PostgreSQL baglanti havuzu hazir (min=1, max=5).")
+
+
+def close_db_pool() -> None:
+    """Uygulama kapanirken havuzdaki baglantilari duzgun kapatir."""
+    global _db_pool
+    if _db_pool is not None:
+        _db_pool.close()
+        _db_pool = None
+
+
 def get_db_connection():
-    return psycopg.connect(DATABASE_URL, autocommit=True, connect_timeout=10)
+    if _db_pool is None:
+        raise RuntimeError("PostgreSQL baglanti havuzu baslatilmamis.")
+    return _db_pool.connection()
 
 
 def is_super_admin(user_id: int | None) -> bool:
@@ -6544,9 +6578,12 @@ exec(compile(_MODERATOR_SOURCE, '<embedded-moderator-system>', 'exec'), _MODERAT
 
 
 async def main() -> None:
+    # Once havuzu ac, sonra sema/tablolarin hazirligini yap.
+    await run_db(init_pool)
     await run_db(init_db)
     threading.Thread(target=_start_health_server, daemon=True).start()
-    session = AiohttpSession(timeout=180)
+    # Telegram istekleri icin asiri uzun bekleme botun kuyrukta takilmasina yol acmasin.
+    session = AiohttpSession(timeout=30)
     bot = Bot(token=BOT_TOKEN, session=session)
     dp = Dispatcher()
     dp.include_router(router)
@@ -6559,7 +6596,12 @@ async def main() -> None:
         worker_task.cancel()
         moderator_worker_task.cancel()
         keep_alive_task.cancel()
+        await asyncio.gather(
+            worker_task, moderator_worker_task, keep_alive_task,
+            return_exceptions=True,
+        )
         await bot.session.close()
+        await run_db(close_db_pool)
 
 
 if __name__ == "__main__":
