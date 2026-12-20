@@ -19,6 +19,7 @@ from psycopg import sql
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+BOT_STARTED_MONOTONIC = time.monotonic()
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 ADMIN_ID_RAW = os.environ.get("ADMIN_ID", "").strip()
@@ -3599,6 +3600,7 @@ def build_profile_support_keyboard() -> InlineKeyboardMarkup:
 def build_admin_panel_keyboard() -> InlineKeyboardMarkup:
     rows = [
         [InlineKeyboardButton(text="Istatistikler", callback_data="apanel:stats"), InlineKeyboardButton(text="Durum Tazele", callback_data="apanel:refresh")],
+        [InlineKeyboardButton(text="📊 Günlük Rapor", callback_data="apanel:daily_report"), InlineKeyboardButton(text="🩺 Sistem Durumu", callback_data="apanel:health")],
         [InlineKeyboardButton(text="Bekleyen Icerikler", callback_data="apanel:pending_media"), InlineKeyboardButton(text="Bekleyen VIP", callback_data="apanel:pending_vip")],
         [InlineKeyboardButton(text="Bekleyen Basvurular", callback_data="apanel:pending_apps"), InlineKeyboardButton(text="Bekleyen Silmeler", callback_data="apanel:pending_del")],
         [InlineKeyboardButton(text="Destek Talepleri", callback_data="apanel:tickets"), InlineKeyboardButton(text="Cekim Talepleri", callback_data="apanel:withdrawals")],
@@ -4359,6 +4361,67 @@ async def _send_random_dist_menu(bot: Bot, chat_id: int, edit_msg: Message | Non
         await bot.send_message(chat_id=chat_id, text=txt, parse_mode="HTML", reply_markup=kb)
 
 
+def get_admin_daily_report() -> dict:
+    """Bugünün medya akışını ve son 7 günün moderatör performansını döndürür."""
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    COUNT(*) FILTER (WHERE (created_at AT TIME ZONE 'Europe/Istanbul')::date = (NOW() AT TIME ZONE 'Europe/Istanbul')::date),
+                    COUNT(*) FILTER (WHERE status = 'pending'),
+                    COUNT(*) FILTER (WHERE status = 'approved'),
+                    COUNT(*) FILTER (WHERE status = 'rejected')
+                FROM submissions;
+                """
+            )
+            submitted_today, pending, approved, rejected = [int(v or 0) for v in cur.fetchone()]
+            cur.execute(
+                """
+                SELECT
+                    COUNT(*) FILTER (WHERE action = 'approve'),
+                    COUNT(*) FILTER (WHERE action = 'reject')
+                FROM mod_media_actions
+                WHERE (created_at AT TIME ZONE 'Europe/Istanbul')::date = (NOW() AT TIME ZONE 'Europe/Istanbul')::date;
+                """
+            )
+            mod_approved_today, mod_rejected_today = [int(v or 0) for v in cur.fetchone()]
+            cur.execute(
+                """
+                SELECT u.user_id, COALESCE(u.full_name, u.username, u.user_id::text),
+                       COUNT(*) FILTER (WHERE a.action = 'approve') AS approved_count,
+                       COUNT(*) FILTER (WHERE a.action = 'reject') AS rejected_count
+                FROM mod_media_actions a
+                JOIN users u ON u.user_id = a.mod_user_id
+                WHERE a.created_at >= NOW() - INTERVAL '7 days'
+                GROUP BY u.user_id, u.full_name, u.username
+                ORDER BY approved_count DESC, rejected_count DESC, u.user_id
+                LIMIT 5;
+                """
+            )
+            top_mods = cur.fetchall()
+    return {
+        'submitted_today': submitted_today, 'pending': pending, 'approved': approved,
+        'rejected': rejected, 'mod_approved_today': mod_approved_today,
+        'mod_rejected_today': mod_rejected_today, 'top_mods': top_mods,
+    }
+
+
+def get_system_health() -> tuple[bool, str, int]:
+    """Database reachability and pending queue check; does not modify data."""
+    try:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1;")
+                cur.fetchone()
+                cur.execute("SELECT COUNT(*) FROM submissions WHERE status = 'pending';")
+                pending = int(cur.fetchone()[0] or 0)
+        return True, 'Veritabanı bağlantısı başarılı', pending
+    except Exception as exc:
+        logger.exception("Sistem sağlık kontrolü başarısız")
+        return False, str(exc)[:240], -1
+
+
 async def _build_stats_html() -> str:
     s = await run_db(get_bot_stats)
     goal = await run_db(get_gallery_goal)
@@ -4964,6 +5027,59 @@ async def handle_all_callbacks(callback: CallbackQuery, bot: Bot) -> None:
                 await msg.edit_text(f"{stats_html}\n\n<b>Admin Paneli</b>", parse_mode="HTML", reply_markup=build_admin_panel_keyboard())
             except Exception:
                 pass
+        return
+
+    if data == "apanel:daily_report":
+        if not is_admin_user(uid):
+            await callback.answer("Yetkisiz.", show_alert=True)
+            return
+        await callback.answer("Rapor hazırlanıyor...")
+        report = await run_db(get_admin_daily_report)
+        top_lines = []
+        for idx, row in enumerate(report['top_mods'], 1):
+            mod_id, name, approved_cnt, rejected_cnt = row
+            top_lines.append(
+                f"{idx}. {html.escape(str(name))} (<code>{int(mod_id)}</code>) — "
+                f"✅ {int(approved_cnt)} / ❌ {int(rejected_cnt)}"
+            )
+        top_text = "\n".join(top_lines) if top_lines else "Henüz moderatör işlemi kaydedilmemiş."
+        report_text = (
+            "<b>📊 Günlük Yönetim Raporu</b>\n"
+            f"• Bugün gelen medya: <b>{report['submitted_today']}</b>\n"
+            f"• Şu an bekleyen: <b>{report['pending']}</b>\n"
+            f"• Toplam onaylı: <b>{report['approved']}</b> | Reddedilen: <b>{report['rejected']}</b>\n\n"
+            "<b>Bugünkü moderatör işlemleri</b>\n"
+            f"• Onay: <b>{report['mod_approved_today']}</b> | Red: <b>{report['mod_rejected_today']}</b>\n\n"
+            "<b>Son 7 günün en aktif moderatörleri</b>\n" + top_text
+        )
+        if msg:
+            await msg.edit_text(report_text, parse_mode="HTML", reply_markup=with_back([], "menu:admin"))
+        else:
+            await bot.send_message(chat_id=chat_id, text=report_text, parse_mode="HTML", reply_markup=with_back([], "menu:admin"))
+        return
+
+    if data == "apanel:health":
+        if not is_admin_user(uid):
+            await callback.answer("Yetkisiz.", show_alert=True)
+            return
+        await callback.answer("Kontrol ediliyor...")
+        healthy, detail, pending = await run_db(get_system_health)
+        uptime_seconds = max(0, int(time.monotonic() - BOT_STARTED_MONOTONIC))
+        hours, rem = divmod(uptime_seconds, 3600)
+        minutes, seconds = divmod(rem, 60)
+        status = "🟢 Sağlıklı" if healthy else "🔴 Sorun var"
+        health_text = (
+            "<b>🩺 Sistem Durumu</b>\n"
+            f"• Bot: <b>{status}</b>\n"
+            f"• Veritabanı: {html.escape(detail)}\n"
+            f"• Bekleyen medya: <b>{pending if pending >= 0 else 'Kontrol edilemedi'}</b>\n"
+            f"• Bu çalışma oturumundaki süre: <b>{hours}s {minutes}d {seconds}sn</b>\n"
+            f"• Barındırma sağlık adresi: {'Etkin' if RENDER_EXTERNAL_URL else 'Ayarlanmamış'}"
+        )
+        if msg:
+            await msg.edit_text(health_text, parse_mode="HTML", reply_markup=with_back([], "menu:admin"))
+        else:
+            await bot.send_message(chat_id=chat_id, text=health_text, parse_mode="HTML", reply_markup=with_back([], "menu:admin"))
         return
 
     if data == "apanel:stats":
