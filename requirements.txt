@@ -1,4 +1,7 @@
+
 aiogram==3.*
 psycopg[binary]==3.*
 psycopg-pool==3.*
 aiohttp>=3.9,<4
+
+boto3>=1.34,<2
